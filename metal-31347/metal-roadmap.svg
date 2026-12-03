@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 352" width="960" height="352" role="img" aria-labelledby="t d">
+<title id="t">Metal rollout plan for OpenCV 5.x</title>
+<desc id="d">Three phases: the Metal backend with flip, transpose and copies (#31347), more core operations after #31162, and imgproc operations once cv::accel has imgproc hooks (design in #31183).</desc>
+<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M1 1.5 L9 5 L1 8.5 z" fill="#59636e"/>
+  </marker>
+</defs>
+<rect x="0.5" y="0.5" width="959" height="351" rx="12" fill="#ffffff" stroke="#d1d9e0"/>
+<text x="28" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="21" font-weight="700" fill="#1f2328" text-anchor="start">Metal rollout plan for OpenCV 5.x</text>
+<text x="28" y="66" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#59636e" text-anchor="start">One PR per phase. Each one is useful on its own.</text>
+<line x1="170" y1="104" x2="790" y2="104" stroke="#d1d9e0" stroke-width="2"/>
+<circle cx="170.0" cy="104" r="9" fill="#0969da"/>
+<circle cx="170.0" cy="104" r="3.5" fill="#ffffff"/>
+<line x1="170" y1="114" x2="170" y2="128" stroke="#d1d9e0" stroke-width="1.5"/>
+<circle cx="480.0" cy="104" r="8" fill="#ffffff" stroke="#8c959f" stroke-width="2"/>
+<line x1="480" y1="114" x2="480" y2="128" stroke="#d1d9e0" stroke-width="1.5"/>
+<circle cx="790.0" cy="104" r="8" fill="#ffffff" stroke="#8c959f" stroke-width="2"/>
+<line x1="790" y1="114" x2="790" y2="128" stroke="#d1d9e0" stroke-width="1.5"/>
+<rect x="28" y="128" width="284" height="200" rx="12" fill="#f3f9ff" stroke="#54aeff" stroke-width="1.5"/>
+<text x="46" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#0969da" text-anchor="start" letter-spacing="0.8">PHASE 1</text>
+<rect x="182.3" y="143" width="111.7" height="22" rx="11" fill="#0969da"/>
+<text x="238.15" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#ffffff" text-anchor="middle">#31347 · open</text>
+<text x="46" y="188" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328" text-anchor="start">Metal backend</text>
+<rect x="46" y="204" width="46.8" height="24" rx="6" fill="#ffffff" stroke="#c3cbd3" stroke-width="1"/>
+<text x="69.4" y="220.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#1f2328" text-anchor="middle">flip</text>
+<rect x="99.8" y="204" width="82.8" height="24" rx="6" fill="#ffffff" stroke="#c3cbd3" stroke-width="1"/>
+<text x="141.2" y="220.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#1f2328" text-anchor="middle">transpose</text>
+<rect x="189.6" y="204" width="75.6" height="24" rx="6" fill="#ffffff" stroke="#c3cbd3" stroke-width="1"/>
+<text x="227.4" y="220.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#1f2328" text-anchor="middle">2-D copy</text>
+<text x="46" y="251" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#59636e" text-anchor="start">plus memory handling, tests and perf</text>
+<rect x="40" y="274" width="260" height="42" rx="8" fill="#f6f8fa"/>
+<circle cx="56" cy="289" r="4.5" fill="#1a7f37"/>
+<text x="68" y="293" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#1f2328" text-anchor="start">Builds on #30398 and #30925</text>
+<text x="68" y="309" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">cv::accel, merged</text>
+<rect x="338" y="128" width="284" height="200" rx="12" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<text x="356" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#59636e" text-anchor="start" letter-spacing="0.8">PHASE 2</text>
+<rect x="533.7" y="143" width="70.3" height="22" rx="11" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+<text x="568.85" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#59636e" text-anchor="middle">planned</text>
+<text x="356" y="188" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328" text-anchor="start">More core operations</text>
+<rect x="356" y="204" width="54" height="24" rx="6" fill="#ffffff" stroke="#c3cbd3" stroke-width="1"/>
+<text x="383" y="220.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#1f2328" text-anchor="middle">setTo</text>
+<rect x="417" y="204" width="82.8" height="24" rx="6" fill="#ffffff" stroke="#c3cbd3" stroke-width="1"/>
+<text x="458.4" y="220.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#1f2328" text-anchor="middle">convertTo</text>
+<rect x="506.8" y="204" width="90" height="24" rx="6" fill="#ffffff" stroke="#c3cbd3" stroke-width="1"/>
+<text x="551.8" y="220.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#1f2328" text-anchor="middle">arithmetic</text>
+<rect x="356" y="235" width="68.4" height="24" rx="6" fill="#ffffff" stroke="#c3cbd3" stroke-width="1"/>
+<text x="390.2" y="251.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#1f2328" text-anchor="middle">bitwise</text>
+<rect x="431.4" y="235" width="54" height="24" rx="6" fill="#ffffff" stroke="#c3cbd3" stroke-width="1"/>
+<text x="458.4" y="251.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#1f2328" text-anchor="middle">split</text>
+<rect x="492.4" y="235" width="54" height="24" rx="6" fill="#ffffff" stroke="#c3cbd3" stroke-width="1"/>
+<text x="519.4" y="251.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#1f2328" text-anchor="middle">merge</text>
+<rect x="350" y="274" width="260" height="42" rx="8" fill="#f6f8fa"/>
+<circle cx="366" cy="289" r="4.5" fill="#d4a72c"/>
+<text x="378" y="293" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#1f2328" text-anchor="start">Needs #31162 (open)</text>
+<text x="378" y="309" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">OpenCL outputs follow inputs</text>
+<rect x="648" y="128" width="284" height="200" rx="12" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<text x="666" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#59636e" text-anchor="start" letter-spacing="0.8">PHASE 3</text>
+<rect x="843.7" y="143" width="70.3" height="22" rx="11" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+<text x="878.85" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#59636e" text-anchor="middle">planned</text>
+<text x="666" y="188" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328" text-anchor="start">imgproc operations</text>
+<rect x="666" y="204" width="82.8" height="24" rx="6" fill="#ffffff" stroke="#c3cbd3" stroke-width="1"/>
+<text x="707.4" y="220.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#1f2328" text-anchor="middle">threshold</text>
+<rect x="755.8" y="204" width="75.6" height="24" rx="6" fill="#ffffff" stroke="#c3cbd3" stroke-width="1"/>
+<text x="793.6" y="220.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#1f2328" text-anchor="middle">cvtColor</text>
+<rect x="838.4" y="204" width="61.2" height="24" rx="6" fill="#ffffff" stroke="#c3cbd3" stroke-width="1"/>
+<text x="869" y="220.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#1f2328" text-anchor="middle">resize</text>
+<rect x="666" y="235" width="82.8" height="24" rx="6" fill="#ffffff" stroke="#c3cbd3" stroke-width="1"/>
+<text x="707.4" y="251.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#1f2328" text-anchor="middle">boxFilter</text>
+<rect x="755.8" y="235" width="104.4" height="24" rx="6" fill="#ffffff" stroke="#c3cbd3" stroke-width="1"/>
+<text x="808" y="251.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#1f2328" text-anchor="middle">GaussianBlur</text>
+<rect x="660" y="274" width="260" height="42" rx="8" fill="#f6f8fa"/>
+<circle cx="676" cy="289" r="4.5" fill="#d4a72c"/>
+<text x="688" y="293" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#1f2328" text-anchor="start">Needs imgproc hooks</text>
+<text x="688" y="309" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">none yet; design in #31183 (draft)</text>
+<line x1="317" y1="228.0" x2="333" y2="228.0" stroke="#59636e" stroke-width="1.6" marker-end="url(#arr)"/>
+<line x1="627" y1="228.0" x2="643" y2="228.0" stroke="#59636e" stroke-width="1.6" marker-end="url(#arr)"/>
+</svg>
