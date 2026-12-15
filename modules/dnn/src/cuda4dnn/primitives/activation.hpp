@@ -27,7 +27,9 @@ namespace cv { namespace dnn { namespace cuda4dnn {
             const std::vector<UMat>& outputs,
             csl::Workspace& workspace) override
         {
-            for (int i = 0; i < inputs.size(); i++)
+            // output i comes from input i; extra inputs (Clip's min/max) are parameters, not data
+            CV_Assert(inputs.size() >= outputs.size());
+            for (size_t i = 0; i < outputs.size(); i++)
             {
                 auto input = csl::viewOf<T>(inputs[i]);
                 auto output = csl::spanOf<T>(outputs[i]);
