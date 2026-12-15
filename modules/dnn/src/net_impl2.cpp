@@ -615,6 +615,7 @@ void Net::Impl::finalizeGraph(const Ptr<Graph>& graph, bool useCUDA)
     // avoids partial CPU<->CUDA execution and its host/device coherence hazards for now.
     std::vector<Ptr<Layer> > cudaExecs;
     bool graphOnCuda = false;
+    size_t ncudaOps = 0, ncpuOps = 0;  // ops per backend (hybrid mode)
     if (useCUDA && cudaInfo) {
         // a dynamic op stays on CUDA only if getMemoryShapes() reads its value inputs through
         // argTensor(), i.e. the host copies forwardGraph() downloads before the op runs
@@ -686,18 +687,34 @@ void Net::Impl::finalizeGraph(const Ptr<Graph>& graph, bool useCUDA)
             }
         }
 
+        // OPENCV_DNN_CUDA_HYBRID=1: an op that cannot run on CUDA runs on the CPU instead of
+        // sending the whole graph there; the per-arg dirty flags move its inputs and outputs.
+        static const bool hybrid = utils::getConfigurationParameterBool("OPENCV_DNN_CUDA_HYBRID", false);
         graphOnCuda = true;
         cudaExecs.assign(nops, Ptr<Layer>());
         for (i = 0; i < nops; i++) {
             const Ptr<LayerInfo>& op = prog[i];
             if (!op || g->hostShapeOp_[i])
                 continue;  // a host shape op takes its CPU exec below
-            if (op->subgraphs()) { graphOnCuda = false; break; }  // control-flow bodies stay on CPU
-            if (op->dynamicOutputShapes() && !hostSizedDynamicOps.count(op->type)) { graphOnCuda = false; break; }
-            Ptr<Layer> e = LayerFactory::createExec(op->type, DNN_BACKEND_CUDA, op, &cudaInfo->context);
-            if (!e) { graphOnCuda = false; break; }
+            bool onCpu = op->subgraphs() != nullptr ||  // control-flow bodies stay on CPU
+                         (op->dynamicOutputShapes() && !hostSizedDynamicOps.count(op->type));
+            Ptr<Layer> e;
+            if (!onCpu) {
+                e = LayerFactory::createExec(op->type, DNN_BACKEND_CUDA, op, &cudaInfo->context);
+                onCpu = !e;
+            }
+            if (onCpu) {
+                if (!hybrid) { graphOnCuda = false; break; }
+                ncpuOps++;
+                CV_LOG_INFO(NULL, cv::format("DNN/NewEngine: hybrid: op '%s' (%s) runs on CPU",
+                                             op->name.c_str(), op->type.c_str()));
+                continue;
+            }
             cudaExecs[i] = e;
+            ncudaOps++;
         }
+        if (hybrid && graphOnCuda && ncudaOps == 0)
+            graphOnCuda = false;
         if (!graphOnCuda) {
             cudaExecs.clear();
             g->hostShapeOp_.assign(nops, 0);
@@ -711,7 +728,7 @@ void Net::Impl::finalizeGraph(const Ptr<Graph>& graph, bool useCUDA)
         }
     }
     if (graph == mainGraph)
-        cudaPoolTemps = graphOnCuda;
+        cudaPoolTemps = graphOnCuda && ncpuOps == 0;
 #endif
 
     for (i = 0; i < nops; i++) {
