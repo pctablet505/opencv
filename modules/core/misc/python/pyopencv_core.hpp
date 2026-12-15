@@ -22,6 +22,12 @@ static PyObject* pycvMakeTypeCh(PyObject*, PyObject *value) {
     return PyInt_FromLong(CV_MAKETYPE(depth, channels));
 }
 
+static bool cv_mappable_to(const std::vector<int>& src, cv::MatShape& dst)
+{
+    dst = cv::MatShape(src);
+    return true;
+}
+
 #define CV_DLPACK_CAPSULE_NAME "dltensor"
 #define CV_DLPACK_USED_CAPSULE_NAME "used_dltensor"
 
