@@ -71,7 +71,8 @@ namespace cv { namespace cuda { namespace device
 
         __device__ __forceinline__ elem_type operator ()(float y, float x) const
         {
-            return src(__float2int_rz(y), __float2int_rz(x));
+            // nearest = rounded coordinate, as the CPU warps and remap (truncation shifts by half a pixel)
+            return src(__float2int_rn(y), __float2int_rn(x));
         }
 
         Ptr2D src;

@@ -268,6 +268,24 @@ namespace cv { namespace cuda { namespace device
     //////////////////////////////////////////////////////////////
     // BrdReflect101
 
+    // cv::borderInterpolate() for the reflections: a coordinate any distance outside [0, len) reflects
+    // as often as needed (a single reflection is wrong once |x| reaches len: big borders, far warps)
+    __device__ __forceinline__ int brdReflect101Index(int i, int len)
+    {
+        if (len <= 1)
+            return 0;
+        const int period = 2 * (len - 1);
+        const int m = ::abs(i) % period;
+        return m < len ? m : period - m;
+    }
+
+    __device__ __forceinline__ int brdReflectIndex(int i, int len)
+    {
+        const int period = 2 * len;
+        const int m = (i < 0 ? -i - 1 : i) % period;
+        return m < len ? m : period - 1 - m;
+    }
+
     template <typename D> struct BrdRowReflect101
     {
         typedef D result_type;
@@ -277,12 +295,12 @@ namespace cv { namespace cuda { namespace device
 
         __device__ __forceinline__ int idx_col_low(int x) const
         {
-            return ::abs(x) % (last_col + 1);
+            return brdReflect101Index(x, last_col + 1);
         }
 
         __device__ __forceinline__ int idx_col_high(int x) const
         {
-            return ::abs(last_col - ::abs(last_col - x)) % (last_col + 1);
+            return brdReflect101Index(x, last_col + 1);
         }
 
         __device__ __forceinline__ int idx_col(int x) const
@@ -317,12 +335,12 @@ namespace cv { namespace cuda { namespace device
 
         __device__ __forceinline__ int idx_row_low(int y) const
         {
-            return ::abs(y) % (last_row + 1);
+            return brdReflect101Index(y, last_row + 1);
         }
 
         __device__ __forceinline__ int idx_row_high(int y) const
         {
-            return ::abs(last_row - ::abs(last_row - y)) % (last_row + 1);
+            return brdReflect101Index(y, last_row + 1);
         }
 
         __device__ __forceinline__ int idx_row(int y) const
@@ -357,12 +375,12 @@ namespace cv { namespace cuda { namespace device
 
         __device__ __forceinline__ int idx_row_low(int y) const
         {
-            return ::abs(y) % (last_row + 1);
+            return brdReflect101Index(y, last_row + 1);
         }
 
         __device__ __forceinline__ int idx_row_high(int y) const
         {
-            return ::abs(last_row - ::abs(last_row - y)) % (last_row + 1);
+            return brdReflect101Index(y, last_row + 1);
         }
 
         __device__ __forceinline__ int idx_row(int y) const
@@ -372,12 +390,12 @@ namespace cv { namespace cuda { namespace device
 
         __device__ __forceinline__ int idx_col_low(int x) const
         {
-            return ::abs(x) % (last_col + 1);
+            return brdReflect101Index(x, last_col + 1);
         }
 
         __device__ __forceinline__ int idx_col_high(int x) const
         {
-            return ::abs(last_col - ::abs(last_col - x)) % (last_col + 1);
+            return brdReflect101Index(x, last_col + 1);
         }
 
         __device__ __forceinline__ int idx_col(int x) const
@@ -411,12 +429,12 @@ namespace cv { namespace cuda { namespace device
 
         __device__ __forceinline__ int idx_col_low(int x) const
         {
-            return (::abs(x) - (x < 0)) % (last_col + 1);
+            return brdReflectIndex(x, last_col + 1);
         }
 
         __device__ __forceinline__ int idx_col_high(int x) const
         {
-            return ::abs(last_col - ::abs(last_col - x) + (x > last_col)) % (last_col + 1);
+            return brdReflectIndex(x, last_col + 1);
         }
 
         __device__ __forceinline__ int idx_col(int x) const
@@ -451,12 +469,12 @@ namespace cv { namespace cuda { namespace device
 
         __device__ __forceinline__ int idx_row_low(int y) const
         {
-            return (::abs(y) - (y < 0)) % (last_row + 1);
+            return brdReflectIndex(y, last_row + 1);
         }
 
         __device__ __forceinline__ int idx_row_high(int y) const
         {
-            return ::abs(last_row - ::abs(last_row - y) + (y > last_row)) % (last_row + 1);
+            return brdReflectIndex(y, last_row + 1);
         }
 
         __device__ __forceinline__ int idx_row(int y) const
@@ -491,12 +509,12 @@ namespace cv { namespace cuda { namespace device
 
         __device__ __forceinline__ int idx_row_low(int y) const
         {
-            return (::abs(y) - (y < 0)) % (last_row + 1);
+            return brdReflectIndex(y, last_row + 1);
         }
 
         __device__ __forceinline__ int idx_row_high(int y) const
         {
-            return /*::abs*/(last_row - ::abs(last_row - y) + (y > last_row)) /*% (last_row + 1)*/;
+            return brdReflectIndex(y, last_row + 1);
         }
 
         __device__ __forceinline__ int idx_row(int y) const
@@ -506,12 +524,12 @@ namespace cv { namespace cuda { namespace device
 
         __device__ __forceinline__ int idx_col_low(int x) const
         {
-            return (::abs(x) - (x < 0)) % (last_col + 1);
+            return brdReflectIndex(x, last_col + 1);
         }
 
         __device__ __forceinline__ int idx_col_high(int x) const
         {
-            return (last_col - ::abs(last_col - x) + (x > last_col));
+            return brdReflectIndex(x, last_col + 1);
         }
 
         __device__ __forceinline__ int idx_col(int x) const
