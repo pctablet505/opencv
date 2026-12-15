@@ -2982,6 +2982,48 @@ TEST_P(Test_ONNX_layers, PriorBox_ONNX)
     normAssert(out, ref, "", l1, lInf);
 }
 
+// forward() hands out pooled output buffers: a result the caller still holds is never overwritten,
+// a buffer the caller passes in is filled in place, and a dropped result's buffer is reused.
+TEST_P(Test_ONNX_layers, forward_output_buffers)
+{
+    Net net = readNetFromONNX(findDataFile("dnn/onnx/models/ReLU.onnx"));
+    net.setPreferableBackend(backend);
+    net.setPreferableTarget(target);
+    const Mat x = blobFromNPY(findDataFile("dnn/onnx/data/input_ReLU.npy"));
+    const Mat ref = blobFromNPY(findDataFile("dnn/onnx/data/output_ReLU.npy"));
+
+    // relu(k*x) == k*relu(x): three results held at once, one more than the pool keeps
+    std::vector<Mat> held;
+    for (int k = 1; k <= 3; k++)
+    {
+        Mat xk = x * k;
+        net.setInput(xk);
+        held.push_back(net.forward());
+    }
+    for (int k = 1; k <= 3; k++)
+        normAssert(ref * k, held[k - 1], cv::format("held result %d", k).c_str(), default_l1 * k, default_lInf * k);
+    EXPECT_NE(held[0].data, held[1].data);
+    EXPECT_NE(held[1].data, held[2].data);
+    EXPECT_NE(held[0].data, held[2].data);
+
+    std::vector<Mat> outs(1, Mat(ref.dims, ref.size.p, ref.type(), Scalar(-1)));
+    const uchar* buf = outs[0].data;
+    Mat x4 = x * 4;
+    net.setInput(x4);
+    net.forward(outs);
+    EXPECT_EQ(buf, outs[0].data) << "a caller-supplied output buffer is filled in place";
+    normAssert(ref * 4, outs[0], "in place", default_l1 * 4, default_lInf * 4);
+
+    std::set<const uchar*> released;
+    for (const Mat& m : held)
+        released.insert(m.data);
+    held.clear();
+    net.setInput(x);
+    Mat again = net.forward();
+    EXPECT_EQ(1u, released.count(again.data)) << "a released output buffer is reused";
+    normAssert(ref, again, "after reuse", default_l1, default_lInf);
+}
+
 INSTANTIATE_TEST_CASE_P(/*nothing*/, Test_ONNX_layers, dnnBackendsAndTargets());
 
 class Test_ONNX_nets : public Test_ONNX_layers
