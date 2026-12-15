@@ -28,6 +28,11 @@ static inline void clampFloatChunkDispatch(const float* src, float* dst,
 #include <opencv2/core/hal/interface.h>
 #include <limits>
 #include <cfloat>
+#include "../net_impl.hpp"
+#ifdef HAVE_CUDA
+#include "../op_cuda.hpp"
+#include "../cuda4dnn/primitives/activation.hpp"
+#endif
 #include <cmath>
 #include <algorithm>
 
@@ -115,8 +120,50 @@ public:
 
     virtual bool supportBackend(int backendId) CV_OVERRIDE
     {
+#ifdef HAVE_CUDA
+        float lo, hi;
+        if (backendId == DNN_BACKEND_CUDA)
+            return cudaBounds(lo, hi);
+#endif
         return backendId == DNN_BACKEND_OPENCV;
     }
+
+#ifdef HAVE_CUDA
+    // ClippedReLUOp clamps float data to bounds known at setup: attributes or constant inputs
+    bool cudaBounds(float& lo, float& hi) const
+    {
+        Net::Impl* netimpl_ = getNetImpl(this);
+        if (!netimpl_ || inputs.empty())
+            return false;
+        const int t = netimpl_->argData(inputs[0]).type;
+        if (t >= 0 && CV_MAT_DEPTH(t) != CV_32F && CV_MAT_DEPTH(t) != CV_16F)
+            return false;
+        lo = hasMin ? minValue : -FLT_MAX;
+        hi = hasMax ? maxValue : FLT_MAX;
+        for (size_t k = 1; k <= 2 && k < inputs.size(); k++) {
+            if (inputs[k].empty())
+                continue;
+            if (!netimpl_->isConstArg(inputs[k]))
+                return false;
+            Mat m = netimpl_->argTensor(inputs[k]), f;
+            if (m.total() != 1)
+                return false;
+            m.convertTo(f, CV_32F);
+            (k == 1 ? lo : hi) = f.at<float>(0);
+        }
+        return lo <= hi;
+    }
+
+    Ptr<BackendNode> initCUDA(void* context_, InputArrayOfArrays inputs_arr, InputArrayOfArrays) CV_OVERRIDE
+    {
+        auto context = reinterpret_cast<cuda4dnn::csl::CSLContext*>(context_);
+        const int depth = inputs_arr.depth(0);
+        CV_Check(depth, depth == CV_32F || depth == CV_16F, "Clip: the CUDA path clamps float data only");
+        float lo = 0.f, hi = 0.f;
+        CV_Assert(cudaBounds(lo, hi));
+        return make_cuda_node<cuda4dnn::ClippedReLUOp>(preferableTarget, std::move(context->stream), lo, hi);
+    }
+#endif
 
     // Clip rewrites values in place of the input layout.
     virtual bool alwaysSupportInplace() const CV_OVERRIDE { return true; }
