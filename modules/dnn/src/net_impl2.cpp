@@ -5,6 +5,9 @@
 #include "precomp.hpp"
 
 #include "net_impl.hpp"
+#ifdef HAVE_CUDA
+#include "cuda4dnn/kernels/cast.hpp"
+#endif
 
 #include <limits>
 
@@ -1697,16 +1700,29 @@ bool Net::Impl::cudaDownloadOutputToSlot(Arg arg, size_t outIdx, Mat& dst)
     const Mat& host = argTensor(arg);
     const UMat& g = cudaDeviceBuffer(arg);
     const int declared = outIdx < mainGraphOutTypes.size() ? mainGraphOutTypes[outIdx] : -1;
-    // the converting cases (half storage, block layout, a narrower declared type) keep the host tensor path
-    if (host.dims == 0 || host.size.layout == DATA_LAYOUT_BLOCK || g.type() != host.type() ||
+    // half storage of a float output (FP16 target) is widened on the device, before the copy
+    const bool widen = g.type() == CV_16F && host.type() == CV_32F;
+    // the other converting cases (block layout, a narrower declared type) keep the host tensor path
+    if (host.dims == 0 || host.size.layout == DATA_LAYOUT_BLOCK || (g.type() != host.type() && !widen) ||
         (declared >= 0 && CV_MAT_DEPTH(declared) != host.depth()))
         return false;
     Mat* slot = freeOutputSlot(outIdx, true);
     if (!slot)
         return false;
+    const UMat* src = &g;
+    if (widen) {
+        if (cudaOutputFloat.size() <= outIdx)
+            cudaOutputFloat.resize(outIdx + 1);
+        UMat& f = cudaOutputFloat[outIdx];
+        f.allocator = cuda::getCudaAllocator();
+        f.fit(g.shape(), CV_32F);
+        cuda4dnn::kernels::cast<float, half>(cudaInfo->context.stream, cuda4dnn::csl::spanOf<float>(f),
+                                             cuda4dnn::csl::viewOf<half>(g));
+        src = &f;
+    }
     cudaInfo->context.stream.synchronize();
     slot->fit(host.shape(), host.type());
-    g.copyTo(*slot);   // fills the slot in place: same size and type
+    src->copyTo(*slot);   // fills the slot in place: same size and type
     dst = *slot;
     return true;
 }
