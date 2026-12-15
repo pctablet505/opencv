@@ -45,7 +45,8 @@ inline bool cudaSupportsFusion(const PreparedFusion& fusion, int channels)
         return fn == getActivationFunc(ACTIV_GELU) || fn == getActivationFunc(ACTIV_GELU_APPROX) ||
                fn == getActivationFunc(ACTIV_RELU) || fn == getActivationFunc(ACTIV_SWISH) ||
                fn == getActivationFunc(ACTIV_SIGMOID) || fn == getActivationFunc(ACTIV_TANH) ||
-               fn == getActivationFunc(ACTIV_MISH);
+               fn == getActivationFunc(ACTIV_MISH) || fn == getActivationFunc(ACTIV_HARDSWISH) ||
+               fn == getActivationFunc(ACTIV_HARDSIGMOID) || fn == getActivationFunc(ACTIV_ELU);
     if (channels < 0)
         return true;
     return (fusion.scaleBuf.empty() || (int)fusion.scaleBuf.total() == channels) &&
@@ -92,6 +93,15 @@ inline Ptr<BackendNode> makeFusedCudaNode(const PreparedFusion& fusion, const Pt
         postNode = make_cuda_node<cuda4dnn::TanHOp>(target, stream);
     } else if (fn == getActivationFunc(ACTIV_MISH)) {
         postNode = make_cuda_node<cuda4dnn::MishOp>(target, stream);
+    } else if (fn == getActivationFunc(ACTIV_HARDSWISH)) {
+        postNode = make_cuda_node<cuda4dnn::HardSwishOp>(target, stream);
+    } else if (fn == getActivationFunc(ACTIV_HARDSIGMOID)) {
+        const std::vector<float>& p = fusion.activationParams;
+        postNode = make_cuda_node<cuda4dnn::HardSigmoidOp>(target, stream, p.size() > 0 ? p[0] : 0.2f,
+                                                           p.size() > 1 ? p[1] : 0.5f);
+    } else if (fn == getActivationFunc(ACTIV_ELU)) {
+        const std::vector<float>& p = fusion.activationParams;
+        postNode = make_cuda_node<cuda4dnn::ELUOp>(target, stream, p.empty() ? 1.f : p[0]);
     } else {
         const float slope = fusion.activationParams.empty() ? 0.f : fusion.activationParams[0];
         postNode = make_cuda_node<cuda4dnn::ReLUOp>(target, stream, slope);
