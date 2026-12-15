@@ -4129,6 +4129,132 @@ TEST_P(Test_ONNX_layers, SimplifiedLayerNormalization) {
     testONNXModels("simplified_layer_normalization");
 }
 
+#ifdef HAVE_CUDA
+struct RmsNormCudaCase
+{
+    const char* model;
+    MatShape x, scale;
+};
+
+static const RmsNormCudaCase rmsNormCudaCases[] = {
+    // norm_size=1 (single-warp), adaptive reg-cached vectorized MAX_VECS=1 (768), scalar unaligned (771),
+    // FP32-vec / FP16-scalar split (772), FP32 MAX_VECS=2 / FP16 MAX_VECS=1 (2048),
+    // FP32 MAX_VECS=4 / FP16 MAX_VECS=2 (4096), and 2-pass streaming >4096 aligned (5120) & unaligned (5123)
+    {"rms_norm_3d_last_axis", MatShape{2, 8, 1}, MatShape{1}},
+    {"rms_norm_3d_last_axis", MatShape{2, 8, 768}, MatShape{768}},
+    {"rms_norm_3d_last_axis", MatShape{2, 8, 771}, MatShape{771}},
+    {"rms_norm_3d_last_axis", MatShape{2, 8, 772}, MatShape{772}},
+    {"rms_norm_3d_last_axis", MatShape{2, 8, 2048}, MatShape{2048}},
+    {"rms_norm_3d_last_axis", MatShape{2, 8, 4096}, MatShape{4096}},
+    {"rms_norm_3d_last_axis", MatShape{2, 8, 5120}, MatShape{5120}},
+    {"rms_norm_3d_last_axis", MatShape{2, 8, 5123}, MatShape{5123}},
+    // odd loops (3 rows) with 16-byte-aligned row width
+    {"rms_norm_3d_last_axis", MatShape{3, 1, 768}, MatShape{768}},
+    // grid-stride multi-row execution (loops = 66000 > 65535 gridDim.x cap):
+    // single-warp (16) and multi-warp unaligned (33)
+    {"rms_norm_2d_last_axis", MatShape{66000, 16}, MatShape{16}},
+    {"rms_norm_2d_last_axis", MatShape{66000, 33}, MatShape{33}},
+    // non-last axis (axis=1 on 3D [2, 8, 128]) and com.microsoft::SimplifiedLayerNormalization
+    {"rms_norm_3d_axis1", MatShape{2, 8, 128}, MatShape{8, 128}},
+    {"rms_norm_simplified", MatShape{2, 8, 768}, MatShape{768}},
+};
+
+// The first parameter picks the model and the input shape
+typedef testing::TestWithParam<tuple<int, tuple<Backend, Target> > > Test_ONNX_RMSNormalization_CUDA;
+TEST_P(Test_ONNX_RMSNormalization_CUDA, Accuracy)
+{
+    const Backend backend = get<0>(get<1>(GetParam()));
+    const Target target = get<1>(get<1>(GetParam()));
+    if (backend != DNN_BACKEND_CUDA)
+        throw SkipTestException("CUDA-only RMSNormalization kernel dispatch test");
+
+    const auto& c = rmsNormCudaCases[get<0>(GetParam())];
+    const std::string modelRelPath = cv::format("dnn/onnx/models/%s.onnx", c.model);
+    Mat X(c.x, CV_32F), S(c.scale, CV_32F);
+    theRNG().fill(X, RNG::UNIFORM, -2.f, 2.f);
+    theRNG().fill(S, RNG::UNIFORM, 0.5f, 1.5f);
+
+    const std::string modelPath = findDataFile(modelRelPath, true);
+    Net cpu = readNetFromONNX(modelPath, ENGINE_OPENCV);
+    cpu.setPreferableBackend(DNN_BACKEND_OPENCV);
+    cpu.setPreferableTarget(DNN_TARGET_CPU);
+    cpu.setInput(X, "X");
+    cpu.setInput(S, "S");
+    Mat ref = cpu.forward().clone();
+
+    Net gpu = readNetFromONNX(modelPath, ENGINE_OPENCV);
+    gpu.setPreferableBackend(backend);
+    gpu.setPreferableTarget(target);
+    gpu.enableTF32(false);
+    gpu.setInput(X, "X");
+    gpu.setInput(S, "S");
+    Mat out = gpu.forward().clone();
+
+    Ptr<Graph> mainGraph = gpu.getMainGraph();
+    ASSERT_TRUE(mainGraph);
+    const int numOps = static_cast<int>(mainGraph->prog().size());
+    ASSERT_GT(numOps, 0);
+    for (int i = 0; i < numOps; ++i)
+        EXPECT_EQ(DNN_BACKEND_CUDA, mainGraph->opBackend(i)) << modelRelPath << " op=" << i;
+
+    ASSERT_TRUE(cv::checkRange(out));
+    if (target == DNN_TARGET_CUDA_FP16)
+        normAssert(ref, out, "", 2e-3, 1e-2);
+    else
+        normAssert(ref, out, "", 1e-4, 5e-4);
+}
+INSTANTIATE_TEST_CASE_P(/**/, Test_ONNX_RMSNormalization_CUDA, testing::Combine(
+    testing::Range(0, static_cast<int>(sizeof(rmsNormCudaCases) / sizeof(rmsNormCudaCases[0]))),
+    dnnBackendsAndTargets()));
+
+TEST_P(Test_ONNX_layers, RMSNormalization_PreNormFFN_CUDA)
+{
+    if (backend != DNN_BACKEND_CUDA)
+        throw SkipTestException("CUDA-only RMSNormalization pre-norm FFN dispatch test");
+
+    const std::string modelPath = findDataFile("dnn/onnx/models/rms_norm_prenorm_ffn.onnx", true);
+    const int B = 2, S = 8, C = 64, F = 128;
+    Mat X(MatShape{B, S, C}, CV_32F), Sc(MatShape{C}, CV_32F);
+    Mat W1(MatShape{C, F}, CV_32F), W2(MatShape{F, C}, CV_32F);
+    theRNG().fill(X, RNG::UNIFORM, -1.f, 1.f);
+    theRNG().fill(Sc, RNG::UNIFORM, 0.5f, 1.5f);
+    theRNG().fill(W1, RNG::UNIFORM, -0.15f, 0.15f);
+    theRNG().fill(W2, RNG::UNIFORM, -0.1f, 0.1f);
+
+    Net cpu = readNetFromONNX(modelPath, ENGINE_OPENCV);
+    cpu.setPreferableBackend(DNN_BACKEND_OPENCV);
+    cpu.setPreferableTarget(DNN_TARGET_CPU);
+    cpu.setInput(X, "X");
+    cpu.setInput(Sc, "S");
+    cpu.setInput(W1, "W1");
+    cpu.setInput(W2, "W2");
+    Mat ref = cpu.forward().clone();
+
+    Net gpu = readNetFromONNX(modelPath, ENGINE_OPENCV);
+    gpu.setPreferableBackend(backend);
+    gpu.setPreferableTarget(target);
+    gpu.enableTF32(false);
+    gpu.setInput(X, "X");
+    gpu.setInput(Sc, "S");
+    gpu.setInput(W1, "W1");
+    gpu.setInput(W2, "W2");
+    Mat out = gpu.forward().clone();
+
+    Ptr<Graph> mainGraph = gpu.getMainGraph();
+    ASSERT_TRUE(mainGraph);
+    const int numOps = static_cast<int>(mainGraph->prog().size());
+    ASSERT_GT(numOps, 0);
+    for (int i = 0; i < numOps; ++i)
+        EXPECT_EQ(DNN_BACKEND_CUDA, mainGraph->opBackend(i)) << "op=" << i;
+
+    ASSERT_TRUE(cv::checkRange(out));
+    if (target == DNN_TARGET_CUDA_FP16)
+        normAssert(ref, out, "", 5e-3, 2e-2);
+    else
+        normAssert(ref, out, "", 1e-4, 5e-4);
+}
+#endif
+
 TEST_P(Test_ONNX_layers, Resize1D) {
     // Rank-3 (N,C,W) Resize folds a unit H axis ([N,C,W] -> [N,C,1,W]) to reuse the NCHW kernel.
     testONNXModels("resize_1d_linear");
