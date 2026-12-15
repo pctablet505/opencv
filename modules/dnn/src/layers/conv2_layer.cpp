@@ -17,6 +17,7 @@
 #include <opencv2/dnn/layer.details.hpp>  // CV_DNN_REGISTER_EXEC_CLASS
 #ifdef HAVE_CUDA
 #include "../cuda4dnn/primitives/convolution.hpp"
+#include "fusion_cuda.hpp"  // FusedPostOpNode, activation ops
 using namespace cv::dnn::cuda4dnn;
 #endif
 
@@ -1239,6 +1240,33 @@ public:
     }
 
 #ifdef HAVE_CUDA
+    // a fused activation ConvolutionOp has no epilogue for, run by its cuda4dnn op right after
+    // the convolution; returns false for the others
+    static bool cudaPostActivation(ActivationFunc fn)
+    {
+        return fn != nullptr &&
+               (fn == getActivationFunc(ACTIV_HARDSWISH) || fn == getActivationFunc(ACTIV_HARDSIGMOID) ||
+                fn == getActivationFunc(ACTIV_ELU) || fn == getActivationFunc(ACTIV_GELU) ||
+                fn == getActivationFunc(ACTIV_GELU_APPROX));
+    }
+
+    Ptr<BackendNode> makeCudaPostActivation(int targetId, const csl::Stream& stream) const
+    {
+        const ActivationFunc fn = activationFunc;
+        const float p0 = activParams.size() > 0 ? activParams[0] : 0.f;
+        const float p1 = activParams.size() > 1 ? activParams[1] : 0.f;
+        if (fn == getActivationFunc(ACTIV_HARDSWISH))
+            return make_cuda_node<cuda4dnn::HardSwishOp>(targetId, stream);
+        if (fn == getActivationFunc(ACTIV_HARDSIGMOID))
+            return make_cuda_node<cuda4dnn::HardSigmoidOp>(targetId, stream, p0, p1);
+        if (fn == getActivationFunc(ACTIV_ELU))
+            return make_cuda_node<cuda4dnn::ELUOp>(targetId, stream, p0);
+        if (fn == getActivationFunc(ACTIV_GELU))
+            return make_cuda_node<cuda4dnn::GeluOp>(targetId, stream);
+        CV_Assert(fn == getActivationFunc(ACTIV_GELU_APPROX));
+        return make_cuda_node<cuda4dnn::GeluApproximationOp>(targetId, stream);
+    }
+
     bool cudaSupported() const
     {
         if (origWeights.empty() || wshape0.dims != 4)  // [Cout, Cin/group, kh, kw] (2D conv)
@@ -1248,7 +1276,8 @@ public:
         // a fused kernel activation runs on CUDA only if ConvolutionOp has the same one
         if (activationFunc != nullptr &&
             activationFunc != getActivationFunc(ACTIV_SIGMOID) && activationFunc != getActivationFunc(ACTIV_SWISH) &&
-            activationFunc != getActivationFunc(ACTIV_MISH) && activationFunc != getActivationFunc(ACTIV_TANH))
+            activationFunc != getActivationFunc(ACTIV_MISH) && activationFunc != getActivationFunc(ACTIV_TANH) &&
+            !cudaPostActivation(activationFunc))
             return false;
         if (fastActivation != FAST_ACTIV_NONE && fastActivation != FAST_ACTIV_RELU &&
             fastActivation != FAST_ACTIV_LEAKY_RELU && fastActivation != FAST_ACTIV_CLIP)
@@ -1306,7 +1335,8 @@ public:
         config.relu_negative_slope = 0.f;
         config.crelu_floor = 0.f; config.crelu_ceil = 0.f;
         config.power_exp = 1.f; config.power_scale = 1.f; config.power_shift = 0.f;
-        bool hasAct = fastActivation != FAST_ACTIV_NONE || activationFunc != nullptr;
+        const bool postAct = cudaPostActivation(activationFunc);
+        bool hasAct = fastActivation != FAST_ACTIV_NONE || (activationFunc != nullptr && !postAct);
         if (activationFunc == getActivationFunc(ACTIV_SIGMOID)) {
             config.activation_type = ConvolutionConfiguration::ActivationType::SIGMOID;
         } else if (activationFunc == getActivationFunc(ACTIV_SWISH)) {
@@ -1335,9 +1365,15 @@ public:
         else
             config.fusion_mode = ConvolutionConfiguration::FusionMode::NONE;
 
-        return make_cuda_node<cuda4dnn::ConvolutionOp>(
+        csl::Stream postStream = context.stream;
+        Ptr<BackendNode> convNode = make_cuda_node<cuda4dnn::ConvolutionOp>(
             targetId, std::move(context.stream), std::move(context.cudnn_handle),
             config, filters, biasMat);
+        if (!postAct)
+            return convNode;
+        // residual sum (if any) happens inside the convolution, the activation after it, as on the CPU
+        return makePtr<FusedPostOpNode>(convNode.dynamicCast<CUDABackendNode>(),
+                                        makeCudaPostActivation(targetId, postStream).dynamicCast<CUDABackendNode>());
     }
 #endif
 
