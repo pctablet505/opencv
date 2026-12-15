@@ -24,6 +24,7 @@ namespace cv { namespace dnn { namespace cuda4dnn {
         InterpolationType type;
         bool align_corners;
         bool half_pixel_centers;
+        bool length1_at_zero = false;  // ONNX pytorch_half_pixel: an output axis of length 1 samples coordinate 0
     };
 
     template <class T>
@@ -37,6 +38,7 @@ namespace cv { namespace dnn { namespace cuda4dnn {
             type = config.type;
             align_corners = config.align_corners;
             half_pixel_centers = config.half_pixel_centers;
+            length1_at_zero = config.length1_at_zero;
         }
 
         void forward(
@@ -59,7 +61,14 @@ namespace cv { namespace dnn { namespace cuda4dnn {
             csl::Workspace& workspace) override
         {
             CV_Assert(!inputs.empty() && outputs.size() == 1);
-            run(csl::spanOf<T>(outputs[0]), csl::viewOf<T>(inputs[0]));
+            // the kernels resize the last two axes: a 1-D resize of (N, C, W) runs as (N, C, 1, W)
+            const auto as4d = [](const UMat& u) {
+                if (u.dims != 3)
+                    return u;
+                const int sz[] = { u.size[0], u.size[1], 1, u.size[2] };
+                return u.reshape(1, 4, sz);
+            };
+            run(csl::spanOf<T>(as4d(outputs[0])), csl::viewOf<T>(as4d(inputs[0])));
         }
 
     private:
@@ -80,6 +89,11 @@ namespace cv { namespace dnn { namespace cuda4dnn {
             auto in_height = input.get_axis_size(-2), in_width = input.get_axis_size(-1);
             float scale_height = compute_scale(in_height, out_height),
                   scale_width = compute_scale(in_width, out_width);
+            // a zero scale with half-pixel centers clamps every coordinate to 0
+            if (length1_at_zero && out_height == 1)
+                scale_height = 0.f;
+            if (length1_at_zero && out_width == 1)
+                scale_width = 0.f;
 
             if (type == InterpolationType::NEAREST_NEIGHBOUR)
                 kernels::resize_nn<T>(stream, output, input, scale_height, scale_width, align_corners, half_pixel_centers);
@@ -89,7 +103,7 @@ namespace cv { namespace dnn { namespace cuda4dnn {
 
         csl::Stream stream;
         InterpolationType type;
-        bool align_corners, half_pixel_centers;
+        bool align_corners, half_pixel_centers, length1_at_zero;
     };
 
 }}} /* namespace cv::dnn::cuda4dnn */

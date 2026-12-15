@@ -1024,7 +1024,7 @@ public:
                          std::vector<MatShape> &internals) const CV_OVERRIDE
     {
         size_t ninputs = inputs.size();
-        CV_Assert(ninputs == 1 || ninputs == 2 || ninputs >= 4);
+        CV_Assert(ninputs >= 1);  // (X), (X, scales), (X, roi, scales) or (X, roi, scales, sizes)
         outputs.resize(1, inputs[0]);
 
         // Rank-3 (N,C,W): 1-D resize of the W axis; width baked into params, stays rank-3.
@@ -1090,12 +1090,62 @@ public:
         internals.assign(requiredInternals, inputs[0]);
     }
 
+    // ONNX maps output coordinates through the given scales, the CUDA kernels through the in/out
+    // sizes: they agree when the sizes are given, or when every spatial in*scale is a whole number
+    bool cudaScalesMatchSizes() const
+    {
+        if (coordTransModeE == ResizeCoord::ALIGN_CORNERS)
+            return true;  // (in - 1) / (out - 1) either way
+        Net::Impl* netimpl_ = getNetImpl(this);
+        if (!netimpl_)
+            return false;
+        const size_t ninputs = inputs.size();
+        std::vector<float> scales;
+        if (ninputs >= 4 && !inputs[3].empty())
+            return true;
+        if (ninputs == 1) {
+            if (blobs.size() >= 3 && blobs[2].total() > 0)
+                return true;
+            if (blobs.size() >= 2 && blobs[1].total() > 0)
+                tensorToFloatVec(blobs[1], scales);
+            else if (zoomFactorHeight > 0 && zoomFactorWidth > 0)
+                scales = {1.f, 1.f, zoomFactorHeight, zoomFactorWidth};
+            else
+                return true;  // width/height attributes are sizes
+        } else {
+            if (ninputs == 2 && netimpl_->argData(inputs[1]).shape.dims == 4)
+                return true;  // the output takes the spatial size of a reference tensor
+            const Arg s = inputs[ninputs == 2 ? 1 : 2];
+            if (s.empty() || !netimpl_->isConstArg(s))
+                return false;
+            tensorToFloatVec(netimpl_->argTensor(s), scales);
+        }
+        const MatShape shape = netimpl_->argData(inputs[0]).shape;
+        if (shape.dims != 4 || shape.hasSymbols() || scales.size() != 4)
+            return false;
+        for (int i = 2; i < 4; i++) {
+            const double v = (double)shape[i] * scales[i];
+            if (v != std::floor(v))
+                return false;
+        }
+        return true;
+    }
+
     virtual bool supportBackend(int backendId) CV_OVERRIDE
     {
         if (backendId == DNN_BACKEND_CUDA)
         {
             // the cuda4dnn kernels resize the last two axes with floor-nearest or clamped bilinear sampling
             if (antialias || cropAndResize || dynamicROI || !axesAttr.empty())
+                return false;
+            // NCHW, or (N, C, W) for a 1-D resize; an intermediate's rank is unknown here (dims < 0)
+            Net::Impl* netimpl_ = getNetImpl(this);
+            if (!netimpl_ || inputs.empty())
+                return false;
+            const int rank = netimpl_->argData(inputs[0]).shape.dims;
+            if (rank >= 0 && rank != 3 && rank != 4)
+                return false;
+            if (!cudaScalesMatchSizes())
                 return false;
             if (interpolation == "nearest")
                 return nearestModeE == ResizeNearest::FLOOR &&
@@ -1552,6 +1602,7 @@ public:
         }
         else
             CV_Error(Error::StsNotImplemented, "Requested interpolation mode is not available in resize layer.");
+        config.length1_at_zero = coordTransModeE == ResizeCoord::PYTORCH_HALF_PIXEL;
         return make_cuda_node<cuda4dnn::ResizeOp>(preferableTarget, std::move(context->stream), config);
     }
 #endif
