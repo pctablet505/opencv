@@ -848,11 +848,11 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl {
         typename std::enable_if<cxx_utils::is_forward_iterator<ForwardItr>::value, TensorSpan>
             ::type subspan(size_type offset, ForwardItr start, ForwardItr end) const {
             if (start != end) {
-                subspan_(start, end);
+                return subspan_(offset, start, end);
             }
             else {
                 size_type one = 1;
-                subspan_(&one, &one + 1);
+                return subspan_(offset, &one, &one + 1);
             }
         }
 
@@ -1203,11 +1203,11 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl {
         typename std::enable_if<cxx_utils::is_forward_iterator<ForwardItr>::value, TensorView>
             ::type subview(size_type offset, ForwardItr start, ForwardItr end) const {
             if (start != end) {
-                subview_(offset, start, end);
+                return subview_(offset, start, end);
             }
             else {
                 size_type one = 1;
-                subview_(offset, &one, &one + 1);
+                return subview_(offset, &one, &one + 1);
             }
         }
 
