@@ -152,6 +152,10 @@ struct Net::Impl : public detail::NetImplBase
 
     Ptr<Graph> mainGraph;
     std::vector<int> mainGraphOutTypes;
+    // Main-graph output buffers handed to the caller and reused once the caller drops them, so a
+    // forward() neither allocates (and page-faults) a fresh copy of each output nor copies it twice.
+    std::vector<std::vector<Mat> > outputPool;
+    Mat* freeOutputSlot(size_t outIdx, bool pinned);
     int globGraphIdx;
 
     int accuracy;
@@ -344,6 +348,8 @@ struct Net::Impl : public detail::NetImplBase
     void cudaSetHostDirty(Arg arg);       // mark host authoritative (e.g. after a CPU op wrote it)
     void cudaUploadArg(Arg arg, const Mat& hostMat);   // H2D if host dirty
     void cudaDownloadArg(Arg arg, Mat& hostMat);       // D2H if device dirty
+    // D2H of a device-resident main-graph output straight into a free pinned output slot
+    bool cudaDownloadOutputToSlot(Arg arg, size_t outIdx, Mat& dst);
 #endif
 
     #ifdef HAVE_ONNXRUNTIME

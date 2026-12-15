@@ -1689,6 +1689,28 @@ void Net::Impl::cudaDownloadArg(Arg arg, Mat& hostMat)
     }
 }
 
+bool Net::Impl::cudaDownloadOutputToSlot(Arg arg, size_t outIdx, Mat& dst)
+{
+    int idx = arg.idx;
+    if (idx < 0 || idx >= (int)cudaArgDeviceDirty.size() || !cudaArgDeviceDirty[idx])
+        return false;
+    const Mat& host = argTensor(arg);
+    const UMat& g = cudaDeviceBuffer(arg);
+    const int declared = outIdx < mainGraphOutTypes.size() ? mainGraphOutTypes[outIdx] : -1;
+    // the converting cases (half storage, block layout, a narrower declared type) keep the host tensor path
+    if (host.dims == 0 || host.size.layout == DATA_LAYOUT_BLOCK || g.type() != host.type() ||
+        (declared >= 0 && CV_MAT_DEPTH(declared) != host.depth()))
+        return false;
+    Mat* slot = freeOutputSlot(outIdx, true);
+    if (!slot)
+        return false;
+    cudaInfo->context.stream.synchronize();
+    slot->fit(host.shape(), host.type());
+    g.copyTo(*slot);   // fills the slot in place: same size and type
+    dst = *slot;
+    return true;
+}
+
 void Net::Impl::cudaGraphReset()
 {
     if (cudaGraphExec)
@@ -2243,7 +2265,11 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
     outputsVec.resize(n_gr_outputs);
     for (i = 0; i < n_gr_outputs; i++) {
         Arg out = gr_outputs[i];
+        // a caller-supplied output buffer is filled in place; otherwise a pooled one is handed over
+        const bool pooled = isMainGraph && outputsVec[i].empty();
 #ifdef HAVE_CUDA
+        if (pooled && out.idx >= 0 && cudaDownloadOutputToSlot(out, i, outputsVec[i]))
+            continue;
         // A graph output produced on the device must be brought back to host before it is read.
         if (out.idx >= 0) {
             Mat& t = argTensor(out);
@@ -2252,8 +2278,13 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
 #endif
         const Mat& outm = argTensor(out);
         if (isMainGraph) {
+            Mat* slot = pooled && outm.size.layout != DATA_LAYOUT_BLOCK ? freeOutputSlot(i, false) : nullptr;
             if (outm.size.layout == DATA_LAYOUT_BLOCK) {
                 transformLayout(outm, outputsVec[i], originalLayout, originalLayout, outm.size.C);
+            } else if (slot) {
+                slot->fit(outm.shape(), outm.type());
+                outm.copyTo(*slot);
+                outputsVec[i] = *slot;
             } else {
                 outputsVec[i].fit(outm.shape(), outm.type());
                 outm.copyTo(outputsVec[i]);
@@ -2275,6 +2306,29 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
     }
 }
 
+
+// A slot only the pool still references, or a new one while the pool is shallower than
+// kOutputPoolDepth: an `out = net.forward()` loop holds one result while the next is made.
+Mat* Net::Impl::freeOutputSlot(size_t outIdx, bool pinned)
+{
+    static const size_t kOutputPoolDepth = 2;
+    if (outputPool.size() <= outIdx)
+        outputPool.resize(outIdx + 1);
+    std::vector<Mat>& slots = outputPool[outIdx];
+    for (Mat& m : slots)
+        if (m.u && CV_XADD(&m.u->refcount, 0) == 1)
+            return &m;
+    if (slots.size() >= kOutputPoolDepth)
+        return nullptr;
+    slots.emplace_back();
+#ifdef HAVE_CUDA
+    if (pinned)
+        slots.back().allocator = cv::cuda::HostMem::getAllocator(cv::cuda::HostMem::PAGE_LOCKED);
+#else
+    CV_UNUSED(pinned);
+#endif
+    return &slots.back();
+}
 
 void Net::Impl::updateUseCounts(const Ptr<Graph>& graph, std::vector<int>& usecounts) const
 {
