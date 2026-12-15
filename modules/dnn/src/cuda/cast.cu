@@ -5,6 +5,7 @@
 // Third party copyrights are property of their respective owners.
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 #include "grid_stride_range.hpp"
 #include "execution.hpp"
@@ -53,6 +54,40 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace kernels {
             __device__ static std::int64_t apply(float v) { return __float2ll_rz(v); }
         };
 
+        // the FP16 target stores float tensors as half
+        template <>
+        struct Converter<__half, float> {
+            __device__ static __half apply(float v) { return __float2half(v); }
+        };
+        template <>
+        struct Converter<float, __half> {
+            __device__ static float apply(__half v) { return __half2float(v); }
+        };
+        template <>
+        struct Converter<__half, bool> {
+            __device__ static __half apply(bool v) { return __float2half(v ? 1.f : 0.f); }
+        };
+        template <>
+        struct Converter<__half, std::int32_t> {
+            __device__ static __half apply(std::int32_t v) { return __int2half_rn(v); }
+        };
+        template <>
+        struct Converter<__half, std::int64_t> {
+            __device__ static __half apply(std::int64_t v) { return __ll2half_rn(v); }
+        };
+        template <>
+        struct Converter<std::int32_t, __half> {
+            __device__ static std::int32_t apply(__half v) { return __half2int_rz(v); }
+        };
+        template <>
+        struct Converter<std::int64_t, __half> {
+            __device__ static std::int64_t apply(__half v) { return __half2ll_rz(v); }
+        };
+        template <>
+        struct Converter<bool, __half> {
+            __device__ static bool apply(__half v) { return __half2float(v) != 0.f; }
+        };
+
         template <class TOut, class TIn>
         __global__ void cast(Span<TOut> output, View<TIn> input) {
             for (auto i : grid_stride_range(output.size()))
@@ -86,5 +121,14 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace kernels {
     template void cast(const Stream&, Span<float>, View<std::int32_t>);
     template void cast(const Stream&, Span<float>, View<std::int64_t>);
     template void cast(const Stream&, Span<float>, View<float>);
+    template void cast(const Stream&, Span<__half>, View<bool>);
+    template void cast(const Stream&, Span<__half>, View<std::int32_t>);
+    template void cast(const Stream&, Span<__half>, View<std::int64_t>);
+    template void cast(const Stream&, Span<__half>, View<float>);
+    template void cast(const Stream&, Span<bool>, View<__half>);
+    template void cast(const Stream&, Span<std::int32_t>, View<__half>);
+    template void cast(const Stream&, Span<std::int64_t>, View<__half>);
+    template void cast(const Stream&, Span<float>, View<__half>);
+    template void cast(const Stream&, Span<__half>, View<__half>);
 
 }}}} /* namespace cv::dnn::cuda4dnn::kernels */
