@@ -71,6 +71,7 @@ using namespace cv::dnn::ocl4dnn;
 #include "../cuda4dnn/primitives/average_pooling.hpp"
 #include "../cuda4dnn/primitives/roi_pooling.hpp"
 #include "../cuda4dnn/primitives/max_unpooling.hpp"
+#include "../cuda4dnn/primitives/reduce.hpp"
 using namespace cv::dnn::cuda4dnn;
 #endif
 #include <opencv2/core/utils/logger.hpp>
@@ -399,6 +400,22 @@ public:
         inputs_.getUMatVector(inputs);
         outputs_.getUMatVector(outputs);
         MatShape input_shape = cv::dnn::shape(inputs[0]);
+
+        // a global pooling is a mean/max over the spatial axes: one reduction block per (n, c), where cuDNN's
+        // pooling kernel walks the whole H x W window serially in each output thread (SE blocks, heads)
+        const int nspatial = input_shape.dims - 2;
+        bool allGlobal = globalPooling && !computeMaxIdx && (type == AVE || type == MAX) &&
+                         nspatial >= 1 && nspatial <= (int)isGlobalPooling.size();
+        for (int i = 0; allGlobal && i < nspatial; i++)
+            allGlobal = isGlobalPooling[isGlobalPooling.size() - nspatial + i];
+        if (allGlobal)
+        {
+            std::vector<std::int64_t> axes;
+            for (int i = 0; i < nspatial; i++)
+                axes.push_back(2 + i);
+            return make_cuda_node<cuda4dnn::ReduceOp>(preferableTarget, std::move(context->stream),
+                type == AVE ? cuda4dnn::ReduceOpType::MEAN : cuda4dnn::ReduceOpType::MAX, axes, false);
+        }
 
         /* storing max indices is a special case and we deal with it separately */
         if (computeMaxIdx) {
