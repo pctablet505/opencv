@@ -775,8 +775,7 @@ public:
                          std::vector<MatShape> &outputs,
                          std::vector<MatShape> &internals) const CV_OVERRIDE
     {
-        CV_Assert(!dynamicOutputShapes());
-
+        // dynamic pads are read through argTensor(): forwardGraph() has them on the host when it calls this on CUDA
         size_t ninputs = inputs.size();
         CV_Assert(1 <= ninputs && ninputs <= 4);
         Net::Impl* netimpl_ = getNetImpl(this);
