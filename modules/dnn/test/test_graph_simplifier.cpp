@@ -49,6 +49,14 @@ TEST_F(Test_Graph_Simplifier, GeluApproximationSubGraph) {
     test("gelu_approximation", "GeluApproximation");
 }
 
+TEST_F(Test_Graph_Simplifier, GeluApproximationPowSubGraph) {
+    test("gelu_approximation_pow", "GeluApproximation");
+}
+
+TEST_F(Test_Graph_Simplifier, GeluApproximationNoFusionSubGraph) {
+    test("gelu_approximation_wrong_coef", std::vector<std::string>{"NaryEltwise", "TanH"});
+}
+
 TEST_F(Test_Graph_Simplifier, LayerNormSubGraph) {
     test("layer_norm_expanded", "LayerNormalization");
     test("layer_norm_expanded_with_initializers", "LayerNormalization");

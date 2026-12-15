@@ -842,22 +842,22 @@ public:
         {
             // Check Mul[A=0.044714998453855515]
             float coef = extractConstant(net, matchedNodesIds[mul2], 0).at<float>(0);
-            if (coef - 0.044714998453855515 >= 1e-6)
+            if (std::fabs(coef - 0.044714998453855515) >= 1e-6)
                 return false;
 
             // Check Mul[A=sqrt(2/pie)]
             float sqrt_2_pie = extractConstant(net, matchedNodesIds[mul3], 0).at<float>(0);
-            if (sqrt_2_pie - 0.7978845834732056 >= 1e-6)
+            if (std::fabs(sqrt_2_pie - 0.7978845834732056) >= 1e-6)
                 return false;
 
             // Check Add[A=1]
             float add_const = extractConstant(net, matchedNodesIds[add1], 0).at<float>(0);
-            if (add_const - 1.f >= 1e-6)
+            if (std::fabs(add_const - 1.f) >= 1e-6)
                 return false;
 
             // Check Mul[A=0.5]
             float mul_const = extractConstant(net, matchedNodesIds[mul5], 0).at<float>(0);
-            if (mul_const - 0.5f >= 1e-6)
+            if (std::fabs(mul_const - 0.5f) >= 1e-6)
                 return false;
 
             return true;
@@ -867,6 +867,73 @@ public:
 
 private:
     int mul2, mul3, add1, mul5;
+};
+
+/*  Fusion for GeluApproximation as Hugging Face's gelu_new writes it (GPT-2 and others):
+    0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * pow(x, 3))))
+
+        [Input] -> Pow[B=3] -> Mul[B=0.044715] -> Add[x] -> Mul[B=sqrt(2/pi)] -> Tanh -> Add[B=1] -> Mul -> [Output]
+           |                                                                                       |
+           +-> Mul[B=0.5] -------------------------------------------------------------------------+
+
+    Graph after fusion:
+        [Input] -> GeluApproximation -> [Output]
+*/
+class GeluApproximationPowSubGraph : public Subgraph
+{
+public:
+    GeluApproximationPowSubGraph()
+    {
+        int input = addNodeToMatch("");
+        half = addNodeToMatch("Mul", input, addNodeToMatch(""));
+        pow = addNodeToMatch("Pow", input, addNodeToMatch(""));
+        cube = addNodeToMatch("Mul", pow, addNodeToMatch(""));
+        int inner = addNodeToMatch("Add", input, cube);
+        scale = addNodeToMatch("Mul", inner, addNodeToMatch(""));
+        int tanh = addNodeToMatch("Tanh", scale);
+        one = addNodeToMatch("Add", tanh, addNodeToMatch(""));
+        addNodeToMatch("Mul", half, one);
+
+        setFusedNode("GeluApproximation", input);
+    }
+
+    virtual bool match(const Ptr<ImportGraphWrapper>& net, int nodeId,
+                       std::vector<int>& matchedNodesIds) CV_OVERRIDE
+    {
+        return Subgraph::match(net, nodeId, matchedNodesIds) &&
+               hasScalarOperand(net, matchedNodesIds[half], 0.5f) &&
+               hasScalarOperand(net, matchedNodesIds[pow], 3.f) &&
+               hasScalarOperand(net, matchedNodesIds[cube], 0.044715f) &&
+               hasScalarOperand(net, matchedNodesIds[scale], 0.7978845834732056f) &&
+               hasScalarOperand(net, matchedNodesIds[one], 1.f);
+    }
+
+private:
+    // whether an operand of the node, on either side, is a one-element constant equal to value
+    static bool hasScalarOperand(const Ptr<ImportGraphWrapper>& net, int nodeId, float value)
+    {
+        auto onnx_net = net.dynamicCast<ONNXGraphWrapper>();
+        const Ptr<ImportNodeWrapper> node = net->getNode(nodeId);
+        for (int i = 0; i < node->getNumInputs(); i++)
+        {
+            bool isConst = onnx_net->getInputInitializerId(nodeId, i) >= 0;
+            if (!isConst)
+            {
+                const int constId = Subgraph::getInputNodeId(net, node, i);
+                isConst = constId >= 0 && net->getNode(constId)->getType() == "Constant";
+            }
+            if (!isConst)
+                continue;
+            Mat c = extractConstant(net, nodeId, i);
+            if (c.total() != 1)
+                return false;
+            c.convertTo(c, CV_32F);
+            return std::fabs(c.at<float>(0) - value) < 1e-6f * std::max(1.f, std::fabs(value));
+        }
+        return false;
+    }
+
+    int half, pow, cube, scale, one;
 };
 
 /*  Fusion for LayerNormalization.
@@ -1850,6 +1917,7 @@ void simplifySubgraphs(opencv_onnx::GraphProto& net, const std::string& basePath
     subgraphs.push_back(makePtr<AdjustSliceAllOptionalInputsSubgraph>(4));
     subgraphs.push_back(makePtr<GeluSubGraph>());
     subgraphs.push_back(makePtr<GeluApproximationSubGraph>());
+    subgraphs.push_back(makePtr<GeluApproximationPowSubGraph>());
     subgraphs.push_back(makePtr<LayerNormSubGraph>());
     subgraphs.push_back(makePtr<UpsampleSubgraph>());
     subgraphs.push_back(makePtr<ResizeSubgraph1>());

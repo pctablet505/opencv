@@ -3965,6 +3965,14 @@ TEST_P(Test_ONNX_layers, Gelu)
     testONNXModels("gelu_approximation");
 }
 
+TEST_P(Test_ONNX_layers, GeluApproximationForms)
+{
+    // Hugging Face's gelu_new (GPT-2): pow(x, 3), the scalars on the right
+    testONNXModels("gelu_approximation_pow");
+    // a cube coefficient other than 0.044715 is not a GELU: fusing it into one changes the output
+    testONNXModels("gelu_approximation_wrong_coef");
+}
+
 TEST_P(Test_ONNX_layers, OpenAI_CLIP_head)
 {
     testONNXModels("clip-vit-base-head");
