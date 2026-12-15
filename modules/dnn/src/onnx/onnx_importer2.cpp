@@ -1837,12 +1837,15 @@ void ONNXImporter2::parseGemm(LayerParams& layerParams, const opencv_onnx::NodeP
     int n_inputs = node_proto.input_size();
     CV_Assert(2 <= n_inputs && n_inputs <= 3);
 
-    if (net.isConstArg(node_inputs[1]) && (n_inputs == 2 || net.isConstArg(node_inputs[2]))) {
-        Mat B = net.argTensor(node_inputs[1]);
+    // PyTorch exports often feed a parameter through Identity; look through it
+    const Arg constB = resolveConstThroughIdentity(node_inputs[1]);
+    const Arg constC = n_inputs > 2 ? resolveConstThroughIdentity(node_inputs[2]) : Arg();
+    if (net.isConstArg(constB) && (n_inputs == 2 || net.isConstArg(constC))) {
+        Mat B = net.argTensor(constB);
         layerParams.blobs.push_back(B);
         layerParams.set("constB", true);  // weight folded into blobs[0] (enables CUDA InnerProduct)
         if (n_inputs > 2) {
-            Mat bias = net.argTensor(node_inputs[2]);
+            Mat bias = net.argTensor(constC);
             layerParams.blobs.push_back(bias);
             layerParams.set("have_bias", true);
             layerParams.set("constC", true);
@@ -1857,11 +1860,13 @@ void ONNXImporter2::parseMatMul(LayerParams& layerParams, const opencv_onnx::Nod
     int n_inputs = node_proto.input_size();
     CV_Assert(2 <= n_inputs && n_inputs <= 3);
 
-    if (net.isConstArg(node_inputs[1]) && (n_inputs == 2 || net.isConstArg(node_inputs[2]))) {
-        Mat B = net.argTensor(node_inputs[1]);
+    const Arg constB = resolveConstThroughIdentity(node_inputs[1]);
+    const Arg constC = n_inputs > 2 ? resolveConstThroughIdentity(node_inputs[2]) : Arg();
+    if (net.isConstArg(constB) && (n_inputs == 2 || net.isConstArg(constC))) {
+        Mat B = net.argTensor(constB);
         layerParams.blobs.push_back(B);
         if (n_inputs > 2) {
-            Mat bias = net.argTensor(node_inputs[2]);
+            Mat bias = net.argTensor(constC);
             layerParams.blobs.push_back(bias);
         }
         n_inputs = 1;
