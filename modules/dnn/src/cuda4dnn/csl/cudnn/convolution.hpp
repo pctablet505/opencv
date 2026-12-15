@@ -220,12 +220,14 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                     std::vector<int> ipadding(std::begin(zero_padding), std::end(zero_padding));
                     std::vector<int> istride(std::begin(stride), std::end(stride));
                     std::vector<int> idilation(std::begin(dilation), std::end(dilation));
+                    /* half data with FP32 compute (PSEUDO_HALF_CONFIG) for N-d: cuDNN has no TRUE_HALF
+                     * algorithm for many 3D convolutions ("did not return a suitable algorithm") */
                     CUDA4DNN_CHECK_CUDNN(
                         cudnnSetConvolutionNdDescriptor(
                             descriptor,
                             rank, ipadding.data(), istride.data(), idilation.data(),
                             CUDNN_CROSS_CORRELATION,
-                            detail::get_data_type<T>()
+                            std::is_same<T, half>::value ? CUDNN_DATA_FLOAT : detail::get_data_type<T>()
                         )
                     );
                 }
