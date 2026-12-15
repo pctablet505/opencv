@@ -1269,7 +1269,8 @@ public:
 
     bool cudaSupported() const
     {
-        if (origWeights.empty() || wshape0.dims != 4)  // [Cout, Cin/group, kh, kw] (2D conv)
+        // [Cout, Cin/group, kh, kw] (2D) or [Cout, Cin/group, kd, kh, kw] (3D): ConvolutionOp is N-d
+        if (origWeights.empty() || (wshape0.dims != 4 && wshape0.dims != 5))
             return false;
         if (!activ.empty())
             return false;
