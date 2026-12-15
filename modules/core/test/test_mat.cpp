@@ -3823,7 +3823,7 @@ TEST(Core_Mat, ScalarChannelsCheck)
     Mat m8u(4, 4, CV_8UC(8));
     EXPECT_NO_THROW(m8u = Scalar::all(0));
     EXPECT_THROW(m8u = Scalar::all(1), cv::Exception);
-
+}
 
 TEST(Mat, copyTo_GpuMat_destination)
 {
