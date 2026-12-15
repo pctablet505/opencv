@@ -1093,7 +1093,18 @@ public:
     virtual bool supportBackend(int backendId) CV_OVERRIDE
     {
         if (backendId == DNN_BACKEND_CUDA)
-            return interpolation == "nearest" || interpolation == "bilinear" || interpolation == "opencv_linear";
+        {
+            // the cuda4dnn kernels resize the last two axes with floor-nearest or clamped bilinear sampling
+            if (antialias || cropAndResize || dynamicROI || !axesAttr.empty())
+                return false;
+            if (interpolation == "nearest")
+                return nearestModeE == ResizeNearest::FLOOR &&
+                       (coordTransModeE == ResizeCoord::ASYMMETRIC || coordTransModeE == ResizeCoord::TF_HALF_PIXEL_FOR_NN);
+            if (interpolation == "bilinear" || interpolation == "opencv_linear")
+                return coordTransModeE == ResizeCoord::HALF_PIXEL || coordTransModeE == ResizeCoord::PYTORCH_HALF_PIXEL ||
+                       coordTransModeE == ResizeCoord::ALIGN_CORNERS || coordTransModeE == ResizeCoord::ASYMMETRIC;
+            return false;
+        }
 
         if (backendId == DNN_BACKEND_CANN)
             return interpolation == "nearest" || interpolation == "bilinear" || interpolation == "opencv_linear";
