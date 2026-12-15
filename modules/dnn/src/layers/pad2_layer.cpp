@@ -6,6 +6,11 @@
 #include "layers_common.hpp"
 #include "../net_impl.hpp"
 
+#ifdef HAVE_CUDA
+#include "../op_cuda.hpp"
+#include "../cuda4dnn/primitives/padding.hpp"
+#endif
+
 namespace cv
 {
 namespace dnn
@@ -537,8 +542,70 @@ public:
 
     virtual bool supportBackend(int backendId) CV_OVERRIDE
     {
+#ifdef HAVE_CUDA
+        if (backendId == DNN_BACKEND_CUDA)
+        {
+            // PaddingOp: constant or reflect-101 padding, non-negative pads, a constant fill value
+            if (mode != BORDER_CONSTANT && mode != BORDER_REFLECT101)
+                return false;
+            Net::Impl* netimpl_ = getNetImpl(this);
+            if (!netimpl_)
+                return false;
+            if (this->inputs.size() >= 3 && !this->inputs[2].empty() && !netimpl_->isConstArg(this->inputs[2]))
+                return false;
+            std::vector<int> pads;
+            if (getConstSemanticPads(pads))
+                for (int v : pads)
+                    if (v < 0)
+                        return false;
+            return true;
+        }
+#endif
         return backendId == DNN_BACKEND_OPENCV;
     }
+
+#ifdef HAVE_CUDA
+    Ptr<BackendNode> initCUDA(void* context_, InputArrayOfArrays inputs_arr,
+                              InputArrayOfArrays outputs_arr) CV_OVERRIDE
+    {
+        auto context = reinterpret_cast<cuda4dnn::csl::CSLContext*>(context_);
+        Net::Impl* netimpl_ = getNetImpl(this);
+        CV_Assert(netimpl_);
+        const MatShape inpShape = inputs_arr.shape(0);
+        const int ndims = inpShape.dims;
+        std::vector<int> pads;
+        if (this->inputs.size() == 1)
+            pads = pads0;
+        else {
+            // host-sized: forwardGraph() has the pads (and axes) on the host before this runs
+            Mat axesTensor;
+            if (this->inputs.size() >= 4 && !this->inputs[3].empty())
+                axesTensor = netimpl_->argTensor(this->inputs[3]);
+            getPads(ndims, netimpl_->argTensor(this->inputs[1]), axesTensor, pads);
+        }
+        CV_Assert((int)pads.size() == 2 * ndims);
+        std::vector<cv::Range> ranges(ndims);
+        for (int i = 0; i < ndims; i++) {
+            CV_CheckGE(pads[i], 0, "Pad: CUDA does not crop");
+            CV_CheckGE(pads[i + ndims], 0, "Pad: CUDA does not crop");
+            ranges[i] = (pads[i] == 0 && pads[i + ndims] == 0) ? Range::all()
+                                                                 : Range(pads[i], pads[i] + inpShape[i]);
+        }
+        float value = value0;
+        if (this->inputs.size() >= 3 && !this->inputs[2].empty()) {
+            Mat v = netimpl_->argTensor(this->inputs[2]);
+            if (!v.empty()) {
+                Mat vf;
+                v.convertTo(vf, CV_32F);
+                value = vf.at<float>(0);
+            }
+        }
+        const auto type = mode == BORDER_CONSTANT ? cuda4dnn::PaddingType::CONSTANT
+                                                  : cuda4dnn::PaddingType::REFLECTION101;
+        return make_cuda_node_with_type<cuda4dnn::PaddingOp>(preferableTarget, inputs_arr.type(0),
+                                                             std::move(context->stream), type, value, ranges);
+    }
+#endif
 
     virtual bool dynamicOutputShapes() const CV_OVERRIDE
     {

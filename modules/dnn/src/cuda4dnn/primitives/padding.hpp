@@ -47,11 +47,23 @@ namespace cv { namespace dnn { namespace cuda4dnn {
             CV_Assert(inputs.size() == 1 && outputs.size() == 1);
 
             auto input_wrapper = inputs[0].dynamicCast<wrapper_type>();
-            auto input = input_wrapper->getView();
-
             auto output_wrapper = outputs[0].dynamicCast<wrapper_type>();
-            auto output = output_wrapper->getSpan();
+            run(output_wrapper->getSpan(), input_wrapper->getView());
+        }
 
+        // the 5.x engine passes Pad2's pads/value/axes inputs too; only the data is read
+        void forward(
+            const std::vector<UMat>& inputs,
+            const std::vector<UMat>& outputs,
+            csl::Workspace& workspace) override
+        {
+            CV_Assert(!inputs.empty() && outputs.size() == 1);
+            run(csl::spanOf<T>(outputs[0]), csl::viewOf<T>(inputs[0]));
+        }
+
+    private:
+        void run(csl::TensorSpan<T> output, csl::TensorView<T> input)
+        {
             /* suppose we require padding for the first spatial axis (H in NCHW or D in NCDHW)
              *
              * there could be a case where the batch axis, channel axis, and the first spatial axis are all one
@@ -105,7 +117,6 @@ namespace cv { namespace dnn { namespace cuda4dnn {
             }
         }
 
-    private:
         csl::Stream stream;
         PaddingType type;
         T value;
