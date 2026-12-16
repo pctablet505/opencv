@@ -378,7 +378,7 @@ struct Net::Impl : public detail::NetImplBase
     void cudaUploadArg(Arg arg, const Mat& hostMat);   // H2D if host dirty
     void cudaDownloadArg(Arg arg, Mat& hostMat);       // D2H if device dirty
     // D2H of a device-resident main-graph output straight into a free pinned output slot
-    bool cudaDownloadOutputToSlot(Arg arg, size_t outIdx, Mat& dst);
+    bool cudaDownloadOutputToSlot(Arg arg, size_t outIdx, Mat& dst, bool& pendingAsyncCopy, bool& streamSynced);
 #endif
 
     #ifdef HAVE_ONNXRUNTIME

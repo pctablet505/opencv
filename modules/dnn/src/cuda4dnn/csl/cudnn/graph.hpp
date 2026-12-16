@@ -18,6 +18,9 @@
 #include <cstdint>
 #include <algorithm>
 #include <array>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <type_traits>
 #include <vector>
 
@@ -160,7 +163,10 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
             opGraph.finalize();
         }
 
-        /* keep the first engine config whose plan finalizes (i.e. compiles) */
+        size_t free_memory = 0, total_memory = 0;
+        CUDA4DNN_CHECK_CUDA(cudaMemGetInfo(&free_memory, &total_memory));
+
+        /* keep the first engine config whose plan finalizes (i.e. compiles) and fits free VRAM */
         auto pick = [&](cudnnBackendHeurMode_t mode, bool strict) {
             BackendDescriptor heuristics(CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR);
             cudnnBackendDescriptor_t g = opGraph.get();
@@ -203,9 +209,15 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                 plan.set(CUDNN_ATTR_EXECUTION_PLAN_HANDLE,        CUDNN_TYPE_HANDLE,             1, &h);
                 plan.set(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &configHandles[c]);
                 if (cudnnBackendFinalize(plan.get()) == CUDNN_STATUS_SUCCESS) {
-                    engineConfig = std::move(configs[c]);
-                    executionPlan = std::move(plan);
-                    return true;
+                    int64_t ws_cnt = 0, ws_sz = 0;
+                    if (cudnnBackendGetAttribute(plan.get(), CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE,
+                                                 CUDNN_TYPE_INT64, 1, &ws_cnt, &ws_sz) == CUDNN_STATUS_SUCCESS &&
+                        ws_sz >= 0 && static_cast<std::size_t>(ws_sz) < free_memory)
+                    {
+                        engineConfig = std::move(configs[c]);
+                        executionPlan = std::move(plan);
+                        return true;
+                    }
                 }
             }
             return false;
@@ -279,7 +291,22 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
         int64_t cachedCount = 0;
     };
 
-    /** cuDNN graph convolution (NCHW data and OIHW filter, or NHWC/KRSC with channels_last); the plan is built once at construction */
+    /** Per-cuDNN-handle cache of immutable compiled execution plans (shared across identical layers in a Net). */
+    struct GraphPlanCache {
+        std::mutex mu;
+        std::map<std::vector<int64_t>, std::shared_ptr<void>> plans;
+
+        static std::shared_ptr<GraphPlanCache> forHandle(const Handle& handle) {
+            static std::mutex initMu;
+            std::lock_guard<std::mutex> lk(initMu);
+            std::shared_ptr<void>& slot = handle.planCache();
+            if (!slot)
+                slot = std::make_shared<GraphPlanCache>();
+            return std::static_pointer_cast<GraphPlanCache>(slot);
+        }
+    };
+
+    /** cuDNN graph convolution (NCHW data and OIHW filter, or NHWC/KRSC with channels_last); the plan is built once per unique shape/handle */
     template <class T>
     class ConvolutionGraph {
     public:
@@ -289,6 +316,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
             std::vector<int64_t> filter_shape;  /* OC, IC, kernel... */
             std::vector<int64_t> padding_pre, padding_post, stride, dilation; /* one entry per spatial dim */
             bool channels_last = false;          /* NHWC data and KRSC filter instead of NCHW/OIHW */
+            bool filter_channels_last = false;   /* KRSC filter with NCHW data (avoids per-forward filter transpose) */
         };
 
         ConvolutionGraph() = default;
@@ -312,48 +340,83 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
             CV_Assert(params.stride.size() == static_cast<std::size_t>(spatial_dims));
             CV_Assert(params.dilation.size() == static_cast<std::size_t>(spatial_dims));
 
-            /* packed strides read the engine's NCHW buffers and OIHW weights in place */
-            auto strides = params.channels_last ? channelLastStrides : packedStrides;
-            const std::vector<int64_t> xStride = strides(i);
-            const std::vector<int64_t> yStride = strides(o);
-            const std::vector<int64_t> wStride = strides(f);
+            const bool strictFP32 = std::is_same<T, float>::value && !handle.allowTF32();
+            std::vector<int64_t> key;
+            key.reserve(6 + 3 * rank + 4 * spatial_dims);
+            key.push_back(1); /* tag: ConvolutionGraph */
+            key.push_back(static_cast<int64_t>(detail::get_data_type<T>()));
+            key.push_back(params.channels_last ? 1 : 0);
+            key.push_back(params.filter_channels_last ? 1 : 0);
+            key.push_back(strictFP32 ? 1 : 0);
+            key.push_back(rank);
+            key.insert(key.end(), i.begin(), i.end());
+            key.insert(key.end(), o.begin(), o.end());
+            key.insert(key.end(), f.begin(), f.end());
+            key.insert(key.end(), params.padding_pre.begin(), params.padding_pre.end());
+            key.insert(key.end(), params.padding_post.begin(), params.padding_post.end());
+            key.insert(key.end(), params.stride.begin(), params.stride.end());
+            key.insert(key.end(), params.dilation.begin(), params.dilation.end());
 
-            xDesc = makeTensorDescriptor<T>('x', i, xStride);
-            yDesc = makeTensorDescriptor<T>('y', o, yStride);
-            wDesc = makeTensorDescriptor<T>('w', f, wStride);
+            auto cache = GraphPlanCache::forHandle(handle);
+            {
+                std::lock_guard<std::mutex> lk(cache->mu);
+                auto it = cache->plans.find(key);
+                if (it != cache->plans.end()) {
+                    compiled = std::static_pointer_cast<CompiledPlan>(it->second);
+                    return;
+                }
+            }
 
-            convDesc = BackendDescriptor(CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR);
+            auto built = std::make_shared<CompiledPlan>();
+
+            /* packed strides read the engine's NCHW buffers in place; optional KRSC filter avoids filter transposes */
+            const std::vector<int64_t> xStride = params.channels_last ? channelLastStrides(i) : packedStrides(i);
+            const std::vector<int64_t> yStride = params.channels_last ? channelLastStrides(o) : packedStrides(o);
+            const std::vector<int64_t> wStride = (params.channels_last || params.filter_channels_last)
+                                                     ? channelLastStrides(f) : packedStrides(f);
+
+            built->xDesc = makeTensorDescriptor<T>('x', i, xStride);
+            built->yDesc = makeTensorDescriptor<T>('y', o, yStride);
+            built->wDesc = makeTensorDescriptor<T>('w', f, wStride);
+
+            built->convDesc = BackendDescriptor(CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR);
             {
                 cudnnDataType_t comp = CUDNN_DATA_FLOAT;
                 cudnnConvolutionMode_t mode = CUDNN_CROSS_CORRELATION;
-                convDesc.set(CUDNN_ATTR_CONVOLUTION_COMP_TYPE,      CUDNN_TYPE_DATA_TYPE,        1, &comp);
-                convDesc.set(CUDNN_ATTR_CONVOLUTION_CONV_MODE,      CUDNN_TYPE_CONVOLUTION_MODE, 1, &mode);
-                convDesc.set(CUDNN_ATTR_CONVOLUTION_SPATIAL_DIMS,   CUDNN_TYPE_INT64, 1, &spatial_dims);
-                convDesc.set(CUDNN_ATTR_CONVOLUTION_PRE_PADDINGS,   CUDNN_TYPE_INT64, spatial_dims, params.padding_pre.data());
-                convDesc.set(CUDNN_ATTR_CONVOLUTION_POST_PADDINGS,  CUDNN_TYPE_INT64, spatial_dims, params.padding_post.data());
-                convDesc.set(CUDNN_ATTR_CONVOLUTION_DILATIONS,      CUDNN_TYPE_INT64, spatial_dims, params.dilation.data());
-                convDesc.set(CUDNN_ATTR_CONVOLUTION_FILTER_STRIDES, CUDNN_TYPE_INT64, spatial_dims, params.stride.data());
-                convDesc.finalize();
+                built->convDesc.set(CUDNN_ATTR_CONVOLUTION_COMP_TYPE,      CUDNN_TYPE_DATA_TYPE,        1, &comp);
+                built->convDesc.set(CUDNN_ATTR_CONVOLUTION_CONV_MODE,      CUDNN_TYPE_CONVOLUTION_MODE, 1, &mode);
+                built->convDesc.set(CUDNN_ATTR_CONVOLUTION_SPATIAL_DIMS,   CUDNN_TYPE_INT64, 1, &spatial_dims);
+                built->convDesc.set(CUDNN_ATTR_CONVOLUTION_PRE_PADDINGS,   CUDNN_TYPE_INT64, spatial_dims, params.padding_pre.data());
+                built->convDesc.set(CUDNN_ATTR_CONVOLUTION_POST_PADDINGS,  CUDNN_TYPE_INT64, spatial_dims, params.padding_post.data());
+                built->convDesc.set(CUDNN_ATTR_CONVOLUTION_DILATIONS,      CUDNN_TYPE_INT64, spatial_dims, params.dilation.data());
+                built->convDesc.set(CUDNN_ATTR_CONVOLUTION_FILTER_STRIDES, CUDNN_TYPE_INT64, spatial_dims, params.stride.data());
+                built->convDesc.finalize();
             }
 
-            convOp = BackendDescriptor(CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR);
+            built->convOp = BackendDescriptor(CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR);
             {
                 float alpha = 1.0f, beta = 0.0f;
-                cudnnBackendDescriptor_t x = xDesc.get(), w = wDesc.get(), y = yDesc.get(), c = convDesc.get();
-                convOp.set(CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_X,         CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &x);
-                convOp.set(CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_W,         CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &w);
-                convOp.set(CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_Y,         CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &y);
-                convOp.set(CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_CONV_DESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &c);
-                convOp.set(CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_ALPHA,     CUDNN_TYPE_FLOAT, 1, &alpha);
-                convOp.set(CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_BETA,      CUDNN_TYPE_FLOAT, 1, &beta);
-                convOp.finalize();
+                cudnnBackendDescriptor_t x = built->xDesc.get(), w = built->wDesc.get(),
+                                         y = built->yDesc.get(), c = built->convDesc.get();
+                built->convOp.set(CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_X,         CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &x);
+                built->convOp.set(CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_W,         CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &w);
+                built->convOp.set(CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_Y,         CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &y);
+                built->convOp.set(CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_CONV_DESC, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &c);
+                built->convOp.set(CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_ALPHA,     CUDNN_TYPE_FLOAT, 1, &alpha);
+                built->convOp.set(CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_BETA,      CUDNN_TYPE_FLOAT, 1, &beta);
+                built->convOp.finalize();
             }
 
-            const bool strictFP32 = std::is_same<T, float>::value && !handle.allowTF32();
-            buildExecutionPlan(handle, convOp, "convolution", strictFP32, opGraph, engineConfig, executionPlan, workspace_size);
+            buildExecutionPlan(handle, built->convOp, "convolution", strictFP32,
+                               built->opGraph, built->engineConfig, built->executionPlan, built->workspace_size);
+            {
+                std::lock_guard<std::mutex> lk(cache->mu);
+                cache->plans[std::move(key)] = built;
+            }
+            compiled = std::move(built);
         }
 
-        std::size_t get_workspace_size() const noexcept { return static_cast<std::size_t>(workspace_size); }
+        std::size_t get_workspace_size() const noexcept { return compiled ? static_cast<std::size_t>(compiled->workspace_size) : 0; }
 
         void convolve(
             const Handle& handle,
@@ -362,22 +425,25 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
             DevicePtr<T> output,
             WorkspaceInstance scratchpad)
         {
-            CV_Assert(executionPlan);
+            CV_Assert(compiled && compiled->executionPlan);
 
             void* pointers[3] = { const_cast<T*>(input.get()), const_cast<T*>(filter.get()), output.get() };
             const int64_t uids[3] = { 'x', 'w', 'y' };
             void* workspace = static_cast<void*>(scratchpad.get());
             cudnnBackendDescriptor_t pack = variantPackCache.get(3, pointers, uids, workspace);
-            CUDA4DNN_CHECK_CUDNN(cudnnBackendExecute(handle.get(), executionPlan.get(), pack));
+            CUDA4DNN_CHECK_CUDNN(cudnnBackendExecute(handle.get(), compiled->executionPlan.get(), pack));
         }
 
     private:
-        /* the plan references this chain; all of it must outlive the plan */
-        BackendDescriptor xDesc, yDesc, wDesc;
-        BackendDescriptor convDesc, convOp, opGraph;
-        BackendDescriptor engineConfig, executionPlan;
-        int64_t workspace_size = 0;
+        struct CompiledPlan {
+            /* the plan references this chain; all of it must outlive the plan */
+            BackendDescriptor xDesc, yDesc, wDesc;
+            BackendDescriptor convDesc, convOp, opGraph;
+            BackendDescriptor engineConfig, executionPlan;
+            int64_t workspace_size = 0;
+        };
 
+        std::shared_ptr<CompiledPlan> compiled;
         VariantPackCache<3> variantPackCache;
     };
 
@@ -472,7 +538,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
         SDPAGraph& operator=(const SDPAGraph&) = delete;
         SDPAGraph& operator=(SDPAGraph&&) = delete;
 
-        std::size_t get_workspace_size() const noexcept { return static_cast<std::size_t>(workspace_size); }
+        std::size_t get_workspace_size() const noexcept { return compiled ? static_cast<std::size_t>(compiled->workspace_size) : 0; }
 
         bool tryBuild(const Handle& handle, const SDPAGraphParams& p) {
             reset();
@@ -504,6 +570,32 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                 hasScale = (p.scale != 1.0f);
                 hasBias = p.has_bias;
 
+                std::vector<int64_t> key = {
+                    2, /* tag: SDPAGraph */
+                    static_cast<int64_t>(detail::get_data_type<T>()),
+                    p.B, p.H, p.S_q, p.S_kv, p.D_qk, p.D_v,
+                    hasScale ? 1 : 0, hasBias ? 1 : 0,
+                    p.q_stride[0], p.q_stride[1], p.q_stride[2], p.q_stride[3],
+                    p.k_stride[0], p.k_stride[1], p.k_stride[2], p.k_stride[3],
+                    p.v_stride[0], p.v_stride[1], p.v_stride[2], p.v_stride[3],
+                    p.o_stride[0], p.o_stride[1], p.o_stride[2], p.o_stride[3]
+                };
+                if (hasBias) {
+                    key.insert(key.end(), p.bias_dim.begin(), p.bias_dim.end());
+                    key.insert(key.end(), p.bias_stride.begin(), p.bias_stride.end());
+                }
+
+                auto cache = GraphPlanCache::forHandle(handle);
+                {
+                    std::lock_guard<std::mutex> lk(cache->mu);
+                    auto it = cache->plans.find(key);
+                    if (it != cache->plans.end()) {
+                        compiled = std::static_pointer_cast<CompiledPlan>(it->second);
+                        return static_cast<bool>(compiled && compiled->executionPlan);
+                    }
+                }
+
+                auto built = std::make_shared<CompiledPlan>();
                 constexpr int64_t kUidQ = 1;
                 constexpr int64_t kUidK = 2;
                 constexpr int64_t kUidV = 3;
@@ -512,7 +604,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                 constexpr int64_t kUidBias = 6;
 
                 int64_t nextVirtualUid = 100;
-                descs.reserve(64);
+                built->descs.reserve(64);
 
                 const std::array<int64_t, 4> qDim = {p.B, p.H, p.S_q, p.D_qk};
                 const std::array<int64_t, 4> ktDim = {p.B, p.H, p.D_qk, p.S_kv};
@@ -534,9 +626,9 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                                      const std::array<int64_t, 4>& stride,
                                      int64_t alignment, bool is_virtual, bool is_by_value)
                     -> cudnnBackendDescriptor_t {
-                    descs.emplace_back(makeTensorDescriptor(
+                    built->descs.emplace_back(makeTensorDescriptor(
                         uid, dtype, 4, dim.data(), stride.data(), alignment, is_virtual, is_by_value));
-                    return descs.back().get();
+                    return built->descs.back().get();
                 };
 
                 cudnnBackendDescriptor_t qRaw = addTensor(
@@ -554,7 +646,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                 // 1. BMM1: Q @ KT -> bmm1_out (virtual FLOAT)
                 cudnnBackendDescriptor_t curScore = addTensor(
                     nextVirtualUid++, CUDNN_DATA_FLOAT, scoreDim, scoreStride, 16, true, false);
-                ops.push_back(sdpa_detail::addMatmulOp(descs, qRaw, ktRaw, curScore));
+                ops.push_back(sdpa_detail::addMatmulOp(built->descs, qRaw, ktRaw, curScore));
 
                 // 2. Optional scale: curScore * scale -> scaledOut
                 if (hasScale) {
@@ -563,7 +655,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                     cudnnBackendDescriptor_t scaledRaw = addTensor(
                         nextVirtualUid++, CUDNN_DATA_FLOAT, scoreDim, scoreStride, 16, true, false);
                     ops.push_back(sdpa_detail::addPointwiseOp(
-                        descs, CUDNN_POINTWISE_MUL, curScore, scaleRaw, scaledRaw));
+                        built->descs, CUDNN_POINTWISE_MUL, curScore, scaleRaw, scaledRaw));
                     curScore = scaledRaw;
                 }
 
@@ -580,7 +672,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                     cudnnBackendDescriptor_t biasedRaw = addTensor(
                         nextVirtualUid++, CUDNN_DATA_FLOAT, scoreDim, scoreStride, 16, true, false);
                     ops.push_back(sdpa_detail::addPointwiseOp(
-                        descs, CUDNN_POINTWISE_ADD, curScore, biasRaw, biasedRaw));
+                        built->descs, CUDNN_POINTWISE_ADD, curScore, biasRaw, biasedRaw));
                     curScore = biasedRaw;
                 }
 
@@ -588,41 +680,48 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                 //    Max -> Sub -> Exp -> Sum -> (Log + Add -> virtual Stats) + Div -> P (HALF)
                 cudnnBackendDescriptor_t maxRaw = addTensor(
                     nextVirtualUid++, CUDNN_DATA_FLOAT, statDim, statStride, 16, true, false);
-                ops.push_back(sdpa_detail::addReductionOp(descs, CUDNN_REDUCE_TENSOR_MAX, curScore, maxRaw));
+                ops.push_back(sdpa_detail::addReductionOp(built->descs, CUDNN_REDUCE_TENSOR_MAX, curScore, maxRaw));
 
                 cudnnBackendDescriptor_t subRaw = addTensor(
                     nextVirtualUid++, CUDNN_DATA_FLOAT, scoreDim, scoreStride, 16, true, false);
-                ops.push_back(sdpa_detail::addPointwiseOp(descs, CUDNN_POINTWISE_SUB, curScore, maxRaw, subRaw));
+                ops.push_back(sdpa_detail::addPointwiseOp(built->descs, CUDNN_POINTWISE_SUB, curScore, maxRaw, subRaw));
 
                 cudnnBackendDescriptor_t expRaw = addTensor(
                     nextVirtualUid++, CUDNN_DATA_FLOAT, scoreDim, scoreStride, 16, true, false);
-                ops.push_back(sdpa_detail::addPointwiseOp(descs, CUDNN_POINTWISE_EXP, subRaw, nullptr, expRaw));
+                ops.push_back(sdpa_detail::addPointwiseOp(built->descs, CUDNN_POINTWISE_EXP, subRaw, nullptr, expRaw));
 
                 cudnnBackendDescriptor_t sumRaw = addTensor(
                     nextVirtualUid++, CUDNN_DATA_FLOAT, statDim, statStride, 16, true, false);
-                ops.push_back(sdpa_detail::addReductionOp(descs, CUDNN_REDUCE_TENSOR_ADD, expRaw, sumRaw));
+                ops.push_back(sdpa_detail::addReductionOp(built->descs, CUDNN_REDUCE_TENSOR_ADD, expRaw, sumRaw));
 
                 cudnnBackendDescriptor_t logRaw = addTensor(
                     nextVirtualUid++, CUDNN_DATA_FLOAT, statDim, statStride, 16, true, false);
-                ops.push_back(sdpa_detail::addPointwiseOp(descs, CUDNN_POINTWISE_LOG, sumRaw, nullptr, logRaw));
+                ops.push_back(sdpa_detail::addPointwiseOp(built->descs, CUDNN_POINTWISE_LOG, sumRaw, nullptr, logRaw));
 
                 cudnnBackendDescriptor_t statsRaw = addTensor(
                     nextVirtualUid++, CUDNN_DATA_FLOAT, statDim, statStride, 16, true, false);
-                ops.push_back(sdpa_detail::addPointwiseOp(descs, CUDNN_POINTWISE_ADD, maxRaw, logRaw, statsRaw));
+                ops.push_back(sdpa_detail::addPointwiseOp(built->descs, CUDNN_POINTWISE_ADD, maxRaw, logRaw, statsRaw));
 
                 cudnnBackendDescriptor_t probRaw = addTensor(
                     nextVirtualUid++, ioType, scoreDim, scoreStride, 16, true, false);
-                ops.push_back(sdpa_detail::addPointwiseOp(descs, CUDNN_POINTWISE_DIV, expRaw, sumRaw, probRaw));
+                ops.push_back(sdpa_detail::addPointwiseOp(built->descs, CUDNN_POINTWISE_DIV, expRaw, sumRaw, probRaw));
 
                 // 4. BMM2: probOut @ V -> O
-                ops.push_back(sdpa_detail::addMatmulOp(descs, probRaw, vRaw, oRaw));
+                ops.push_back(sdpa_detail::addMatmulOp(built->descs, probRaw, vRaw, oRaw));
 
-                buildExecutionPlan(handle, ops, "SDPA", false, opGraph, engineConfig, executionPlan, workspace_size);
+                buildExecutionPlan(handle, ops, "SDPA", false,
+                                   built->opGraph, built->engineConfig, built->executionPlan, built->workspace_size);
+
+                {
+                    std::lock_guard<std::mutex> lk(cache->mu);
+                    cache->plans[std::move(key)] = built;
+                }
+                compiled = std::move(built);
 
                 CV_LOG_DEBUG(NULL, "DNN/CUDA: cuDNN FlashAttention SDPA plan built (B=" << p.B
                              << " H=" << p.H << " Sq=" << p.S_q << " Skv=" << p.S_kv
                              << " Dqk=" << p.D_qk << " Dv=" << p.D_v
-                             << " ws=" << workspace_size << ")");
+                             << " ws=" << compiled->workspace_size << ")");
                 return true;
             } catch (const cv::Exception& e) {
                 CV_LOG_DEBUG(NULL, "DNN/CUDA: no cuDNN FlashAttention SDPA plan, using the query-tiled path: "
@@ -639,7 +738,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                      DevicePtr<T> O,
                      void* workspace,
                      DevicePtr<const T> bias = DevicePtr<const T>(nullptr)) {
-            CV_Assert(executionPlan);
+            CV_Assert(compiled && compiled->executionPlan);
 
             void* ptrs[6];
             int64_t uids[6];
@@ -657,25 +756,25 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
             }
 
             cudnnBackendDescriptor_t pack = variantPackCache.get(n, ptrs, uids, workspace);
-            CUDA4DNN_CHECK_CUDNN(cudnnBackendExecute(handle.get(), executionPlan.get(), pack));
+            CUDA4DNN_CHECK_CUDNN(cudnnBackendExecute(handle.get(), compiled->executionPlan.get(), pack));
         }
 
     private:
+        struct CompiledPlan {
+            std::vector<BackendDescriptor> descs;
+            BackendDescriptor opGraph, engineConfig, executionPlan;
+            int64_t workspace_size = 0;
+        };
+
         void reset() noexcept {
             variantPackCache.reset();
-            executionPlan = BackendDescriptor();
-            engineConfig = BackendDescriptor();
-            opGraph = BackendDescriptor();
-            descs.clear();
-            workspace_size = 0;
+            compiled.reset();
             hasScale = false;
             hasBias = false;
         }
 
-        std::vector<BackendDescriptor> descs;
-        BackendDescriptor opGraph, engineConfig, executionPlan;
+        std::shared_ptr<CompiledPlan> compiled;
         VariantPackCache<6> variantPackCache;
-        int64_t workspace_size = 0;
         float scaleVal = 1.0f;
         bool hasScale = false;
         bool hasBias = false;

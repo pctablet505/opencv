@@ -67,6 +67,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
         UniqueHandle(UniqueHandle&& other) noexcept {
             stream = std::move(other.stream);
             handle = other.handle;
+            planCache_ = std::move(other.planCache_);
             other.handle = nullptr;
         }
 
@@ -87,6 +88,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
         }
 
         ~UniqueHandle() noexcept {
+            planCache_.reset();
             if (handle != nullptr) {
                 /* cudnnDestroy won't throw if a valid handle is passed */
                 CUDA4DNN_CHECK_CUDNN(cudnnDestroy(handle));
@@ -100,6 +102,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                 UniqueHandle(std::move(*this)); /* destroy current handle */
                 stream = std::move(other.stream);
                 handle = other.handle;
+                planCache_ = std::move(other.planCache_);
                 other.handle = nullptr;
             }
             return *this;
@@ -111,12 +114,16 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
             return handle;
         }
 
+        /** per-handle opaque storage for compiled cuDNN Graph execution plans (destroyed before cudnnDestroy) */
+        std::shared_ptr<void>& planCache() const noexcept { return planCache_; }
+
         /** returns true if the handle is valid */
         explicit operator bool() const noexcept { return static_cast<bool>(handle); }
 
     private:
         Stream stream;
         cudnnHandle_t handle;
+        mutable std::shared_ptr<void> planCache_;
     };
 
     /** @brief sharable cuDNN smart handle
@@ -156,6 +163,12 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
 
         /** returns true if FP32 convolutions may use TF32 tensor cores */
         bool allowTF32() const noexcept { return tf32; }
+
+        /** per-handle opaque storage for compiled cuDNN Graph execution plans */
+        std::shared_ptr<void>& planCache() const noexcept {
+            CV_Assert(handle);
+            return handle->planCache();
+        }
 
     private:
         std::shared_ptr<UniqueHandle> handle;

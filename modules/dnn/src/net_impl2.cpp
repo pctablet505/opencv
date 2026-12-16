@@ -1906,7 +1906,8 @@ void Net::Impl::cudaDownloadArg(Arg arg, Mat& hostMat)
     }
 }
 
-bool Net::Impl::cudaDownloadOutputToSlot(Arg arg, size_t outIdx, Mat& dst)
+bool Net::Impl::cudaDownloadOutputToSlot(Arg arg, size_t outIdx, Mat& dst,
+                                         bool& pendingAsyncCopy, bool& streamSynced)
 {
     int idx = arg.idx;
     if (idx < 0 || idx >= (int)cudaArgDeviceDirty.size() || !cudaArgDeviceDirty[idx])
@@ -1941,9 +1942,14 @@ bool Net::Impl::cudaDownloadOutputToSlot(Arg arg, size_t outIdx, Mat& dst)
         const uchar* devPtr = static_cast<const uchar*>(src->u->handle) + src->offset;
         CUDA4DNN_CHECK_CUDA(cudaMemcpyAsync(slot->data, devPtr, nbytes, cudaMemcpyDeviceToHost,
                                             cudaInfo->context.stream.get()));
-        cudaInfo->context.stream.synchronize();
+        pendingAsyncCopy = true;
+        streamSynced = false;
     } else {
-        cudaInfo->context.stream.synchronize();
+        if (!streamSynced) {
+            cudaInfo->context.stream.synchronize();
+            streamSynced = true;
+            pendingAsyncCopy = false;
+        }
         src->copyTo(*slot);   // fills the slot in place: same size and type
     }
     dst = *slot;
@@ -2502,14 +2508,20 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
     const bool hasCudaOps = cudaInfo && cudaInfo->errorFlag &&
         std::find(gimpl->execBackend_.begin(), gimpl->execBackend_.end(),
                   DNN_BACKEND_CUDA) != gimpl->execBackend_.end();
-    if (hasCudaOps) {
-        // the outputs are read next anyway, so this sync only moves the wait earlier
-        cudaInfo->context.stream.synchronize();
-        if (*cudaInfo->errorFlag) {
-            *cudaInfo->errorFlag = 0;
-            CV_Error(Error::StsOutOfRange, "DNN/CUDA: some of indices are outside of range");
+    bool pendingAsyncCopy = false;
+    bool streamSynced = false;
+    struct AsyncCopySyncGuard {
+        CudaInfo_t* info;
+        bool& pending;
+        bool& synced;
+        ~AsyncCopySyncGuard() {
+            if (info && pending && !synced) {
+                cudaStreamSynchronize(info->context.stream.get());
+                synced = true;
+                pending = false;
+            }
         }
-    }
+    } asyncCopyGuard{ cudaInfo.get(), pendingAsyncCopy, streamSynced };
 #endif
 
     std::vector<Mat>& outputsVec = outputs_.getMatVecRef();
@@ -2519,12 +2531,17 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
         // a caller-supplied output buffer is filled in place; otherwise a pooled one is handed over
         const bool pooled = isMainGraph && outputsVec[i].empty();
 #ifdef HAVE_CUDA
-        if (pooled && out.idx >= 0 && cudaDownloadOutputToSlot(out, i, outputsVec[i]))
+        if (pooled && out.idx >= 0 && cudaDownloadOutputToSlot(out, i, outputsVec[i], pendingAsyncCopy, streamSynced))
             continue;
         // A graph output produced on the device must be brought back to host before it is read.
         if (out.idx >= 0) {
+            const bool devDirty = out.idx < (int)cudaArgDeviceDirty.size() && cudaArgDeviceDirty[out.idx];
             Mat& t = argTensor(out);
             cudaDownloadArg(out, t);
+            if (devDirty) {
+                streamSynced = true;
+                pendingAsyncCopy = false;
+            }
         }
 #endif
         const Mat& outm = argTensor(out);
@@ -2555,6 +2572,17 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
             outputsVec[i] = outm;
         }
     }
+#ifdef HAVE_CUDA
+    if ((hasCudaOps || pendingAsyncCopy) && !streamSynced) {
+        cudaInfo->context.stream.synchronize();
+        streamSynced = true;
+        pendingAsyncCopy = false;
+    }
+    if (hasCudaOps && *cudaInfo->errorFlag) {
+        *cudaInfo->errorFlag = 0;
+        CV_Error(Error::StsOutOfRange, "DNN/CUDA: some of indices are outside of range");
+    }
+#endif
 }
 
 
