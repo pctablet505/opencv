@@ -884,14 +884,16 @@ class GeluApproximationPowSubGraph : public Subgraph
 public:
     GeluApproximationPowSubGraph()
     {
+        // Register non-commutative Pow BEFORE commutative Mul(0.5, x) so Subgraph::replace()
+        // always resolves `input` from Pow's input 0 rather than a swapped Mul constant.
         int input = addNodeToMatch("");
-        half = addNodeToMatch("Mul", input, addNodeToMatch(""));
         pow = addNodeToMatch("Pow", input, addNodeToMatch(""));
         cube = addNodeToMatch("Mul", pow, addNodeToMatch(""));
         int inner = addNodeToMatch("Add", input, cube);
         scale = addNodeToMatch("Mul", inner, addNodeToMatch(""));
         int tanh = addNodeToMatch("Tanh", scale);
         one = addNodeToMatch("Add", tanh, addNodeToMatch(""));
+        half = addNodeToMatch("Mul", input, addNodeToMatch(""));
         addNodeToMatch("Mul", half, one);
 
         setFusedNode("GeluApproximation", input);
@@ -901,35 +903,71 @@ public:
                        std::vector<int>& matchedNodesIds) CV_OVERRIDE
     {
         return Subgraph::match(net, nodeId, matchedNodesIds) &&
+               hasScalarOperandAt(net, matchedNodesIds[pow], 1, 3.f) &&
                hasScalarOperand(net, matchedNodesIds[half], 0.5f) &&
-               hasScalarOperand(net, matchedNodesIds[pow], 3.f) &&
                hasScalarOperand(net, matchedNodesIds[cube], 0.044715f) &&
                hasScalarOperand(net, matchedNodesIds[scale], 0.7978845834732056f) &&
                hasScalarOperand(net, matchedNodesIds[one], 1.f);
     }
 
 private:
-    // whether an operand of the node, on either side, is a one-element constant equal to value
-    static bool hasScalarOperand(const Ptr<ImportGraphWrapper>& net, int nodeId, float value)
+    static bool extractScalarFloat(const Ptr<ImportGraphWrapper>& net, int nodeId, int i, float& out)
     {
         auto onnx_net = net.dynamicCast<ONNXGraphWrapper>();
-        const Ptr<ImportNodeWrapper> node = net->getNode(nodeId);
-        for (int i = 0; i < node->getNumInputs(); i++)
+        if (!onnx_net)
+            return false;
+        if (onnx_net->getInputInitializerId(nodeId, i) >= 0)
         {
-            bool isConst = onnx_net->getInputInitializerId(nodeId, i) >= 0;
-            if (!isConst)
-            {
-                const int constId = Subgraph::getInputNodeId(net, node, i);
-                isConst = constId >= 0 && net->getNode(constId)->getType() == "Constant";
-            }
-            if (!isConst)
-                continue;
             Mat c = extractConstant(net, nodeId, i);
-            if (c.total() != 1)
+            if (c.dims > 1 || c.total() != 1)
                 return false;
             c.convertTo(c, CV_32F);
-            return std::fabs(c.at<float>(0) - value) < 1e-6f * std::max(1.f, std::fabs(value));
+            out = c.at<float>(0);
+            return true;
         }
+        const Ptr<ImportNodeWrapper> node = net->getNode(nodeId);
+        const int constId = Subgraph::getInputNodeId(net, node, i);
+        if (constId < 0 || net->getNode(constId)->getType() != "Constant")
+            return false;
+        auto constWrapper = net->getNode(constId).dynamicCast<ONNXNodeWrapper>();
+        if (!constWrapper || !constWrapper->node)
+            return false;
+        const opencv_onnx::NodeProto* cn = constWrapper->node;
+        for (int a = 0; a < cn->attribute_size(); a++)
+        {
+            const auto& attr = cn->attribute(a);
+            if (attr.name() == "value_float")
+            {
+                out = attr.f();
+                return true;
+            }
+            if (attr.name() == "value" && attr.has_t())
+            {
+                Mat c = getMatFromTensor(attr.t(), false, onnx_net->basePath);
+                if (c.dims > 1 || c.total() != 1)
+                    return false;
+                c.convertTo(c, CV_32F);
+                out = c.at<float>(0);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool hasScalarOperandAt(const Ptr<ImportGraphWrapper>& net, int nodeId, int i, float value)
+    {
+        float v = 0.f;
+        return extractScalarFloat(net, nodeId, i, v) &&
+               std::fabs(v - value) < 1e-6f * std::max(1.f, std::fabs(value));
+    }
+
+    // whether an operand of a commutative binary node, on either side, is a scalar constant equal to value
+    static bool hasScalarOperand(const Ptr<ImportGraphWrapper>& net, int nodeId, float value)
+    {
+        const Ptr<ImportNodeWrapper> node = net->getNode(nodeId);
+        for (int i = 0; i < node->getNumInputs(); i++)
+            if (hasScalarOperandAt(net, nodeId, i, value))
+                return true;
         return false;
     }
 

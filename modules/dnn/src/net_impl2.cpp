@@ -695,6 +695,7 @@ void Net::Impl::finalizeGraph(const Ptr<Graph>& graph, bool useCUDA)
         static const bool hybrid = utils::getConfigurationParameterBool("OPENCV_DNN_CUDA_HYBRID", false);
         graphOnCuda = true;
         cudaExecs.assign(nops, Ptr<Layer>());
+        size_t blockerIdx = nops;
         for (i = 0; i < nops; i++) {
             const Ptr<LayerInfo>& op = prog[i];
             if (!op || g->hostShapeOp_[i])
@@ -707,7 +708,7 @@ void Net::Impl::finalizeGraph(const Ptr<Graph>& graph, bool useCUDA)
                 onCpu = !e;
             }
             if (onCpu) {
-                if (!hybrid) { graphOnCuda = false; break; }
+                if (!hybrid) { graphOnCuda = false; blockerIdx = i; break; }
                 ncpuOps++;
                 CV_LOG_INFO(NULL, cv::format("DNN/NewEngine: hybrid: op '%s' (%s) runs on CPU",
                                              op->name.c_str(), op->type.c_str()));
@@ -721,13 +722,18 @@ void Net::Impl::finalizeGraph(const Ptr<Graph>& graph, bool useCUDA)
         if (!graphOnCuda) {
             cudaExecs.clear();
             g->hostShapeOp_.assign(nops, 0);
-            const Ptr<LayerInfo>& blocker = prog[i];
-            const char* reason = blocker->subgraphs() ? "has subgraphs"
-                               : blocker->dynamicOutputShapes() ? "has dynamic output shapes"
-                               : "has no CUDA exec";
-            CV_LOG_INFO(NULL, cv::format("DNN/NewEngine: graph '%s': op '%s' (%s) %s; "
-                                         "running the whole graph on CPU", graph->name().c_str(),
-                                         blocker->name.c_str(), blocker->type.c_str(), reason));
+            if (blockerIdx < nops) {
+                const Ptr<LayerInfo>& blocker = prog[blockerIdx];
+                const char* reason = blocker->subgraphs() ? "has subgraphs"
+                                   : blocker->dynamicOutputShapes() ? "has dynamic output shapes"
+                                   : "has no CUDA exec";
+                CV_LOG_INFO(NULL, cv::format("DNN/NewEngine: graph '%s': op '%s' (%s) %s; "
+                                             "running the whole graph on CPU", graph->name().c_str(),
+                                             blocker->name.c_str(), blocker->type.c_str(), reason));
+            } else {
+                CV_LOG_INFO(NULL, cv::format("DNN/NewEngine: graph '%s': no op has a CUDA exec; "
+                                             "running the whole graph on CPU", graph->name().c_str()));
+            }
         }
     }
     if (graph == mainGraph)
@@ -1702,8 +1708,9 @@ bool Net::Impl::cudaDownloadOutputToSlot(Arg arg, size_t outIdx, Mat& dst)
     const int declared = outIdx < mainGraphOutTypes.size() ? mainGraphOutTypes[outIdx] : -1;
     // half storage of a float output (FP16 target) is widened on the device, before the copy
     const bool widen = g.type() == CV_16F && host.type() == CV_32F;
-    // the other converting cases (block layout, a narrower declared type) keep the host tensor path
-    if (host.dims == 0 || host.size.layout == DATA_LAYOUT_BLOCK || (g.type() != host.type() && !widen) ||
+    // the other converting cases (block layout, a narrower declared type, empty/0-D) keep the host path
+    if (host.dims == 0 || host.empty() || g.empty() || host.size.layout == DATA_LAYOUT_BLOCK ||
+        (g.type() != host.type() && !widen) ||
         (declared >= 0 && CV_MAT_DEPTH(declared) != host.depth()))
         return false;
     Mat* slot = freeOutputSlot(outIdx, true);
@@ -1720,9 +1727,17 @@ bool Net::Impl::cudaDownloadOutputToSlot(Arg arg, size_t outIdx, Mat& dst)
                                              cuda4dnn::csl::viewOf<half>(g));
         src = &f;
     }
-    cudaInfo->context.stream.synchronize();
     slot->fit(host.shape(), host.type());
-    src->copyTo(*slot);   // fills the slot in place: same size and type
+    const std::size_t nbytes = slot->total() * slot->elemSize();
+    if (nbytes > 0 && src->isContinuous() && slot->isContinuous() && src->u && src->u->handle) {
+        const uchar* devPtr = static_cast<const uchar*>(src->u->handle) + src->offset;
+        CUDA4DNN_CHECK_CUDA(cudaMemcpyAsync(slot->data, devPtr, nbytes, cudaMemcpyDeviceToHost,
+                                            cudaInfo->context.stream.get()));
+        cudaInfo->context.stream.synchronize();
+    } else {
+        cudaInfo->context.stream.synchronize();
+        src->copyTo(*slot);   // fills the slot in place: same size and type
+    }
     dst = *slot;
     return true;
 }
@@ -2162,6 +2177,11 @@ void Net::Impl::forwardGraph(Ptr<Graph>& graph, InputArrayOfArrays inputs_,
                 CV_Error_(Error::StsNotImplemented,
                           ("unknown layer type '%s' with subgraphs", op->type.c_str()));
             }
+#ifdef HAVE_CUDA
+            // Subgraph executed on CPU; invalidate any stale device copy of its outputs.
+            for (size_t k = 0; k < noutputs; k++)
+                cudaSetHostDirty(outputs[k]);
+#endif
         }
         CV_Assert(outMats.size() == noutputs);
 
@@ -2330,19 +2350,26 @@ Mat* Net::Impl::freeOutputSlot(size_t outIdx, bool pinned)
     static const size_t kOutputPoolDepth = 2;
     if (outputPool.size() <= outIdx)
         outputPool.resize(outIdx + 1);
-    std::vector<Mat>& slots = outputPool[outIdx];
-    for (Mat& m : slots)
-        if (m.u && CV_XADD(&m.u->refcount, 0) == 1)
-            return &m;
-    if (slots.size() >= kOutputPoolDepth)
-        return nullptr;
-    slots.emplace_back();
+    MatAllocator* wantAlloc = nullptr;
 #ifdef HAVE_CUDA
     if (pinned)
-        slots.back().allocator = cv::cuda::HostMem::getAllocator(cv::cuda::HostMem::PAGE_LOCKED);
+        wantAlloc = cv::cuda::HostMem::getAllocator(cv::cuda::HostMem::PAGE_LOCKED);
 #else
     CV_UNUSED(pinned);
 #endif
+    std::vector<Mat>& slots = outputPool[outIdx];
+    for (Mat& m : slots) {
+        if (m.allocator != wantAlloc)
+            continue;
+        if (!m.u || (CV_XADD(&m.u->refcount, 0) == 1 &&
+                     CV_XADD(&m.u->urefcount, 0) == 0 &&
+                     CV_XADD(&m.u->mapcount, 0) == 0))
+            return &m;
+    }
+    if (slots.size() >= kOutputPoolDepth)
+        return nullptr;
+    slots.emplace_back();
+    slots.back().allocator = wantAlloc;
     return &slots.back();
 }
 

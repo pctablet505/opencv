@@ -75,14 +75,15 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace kernels {
         {
             using vector_type = get_vector_type_t<T, V>;
             const int p = blockIdx.y;
-            const index_type size = pieces.size[p] / V;
-            const index_type stride = block_stride / V;
-            const index_type offset = pieces.offset[p] / V;
+            const std::size_t size = static_cast<std::size_t>(pieces.size[p]) / V;
+            const std::size_t stride = static_cast<std::size_t>(block_stride) / V;
+            const std::size_t offset = static_cast<std::size_t>(pieces.offset[p]) / V;
             const auto* src = reinterpret_cast<const vector_type*>(pieces.src[p]);
             auto* dst = reinterpret_cast<vector_type*>(output);
-            const index_type total = outer * size;
-            for (index_type i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
-                const index_type b = i / size;
+            const std::size_t total = static_cast<std::size_t>(outer) * size;
+            const std::size_t step = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+            for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += step) {
+                const std::size_t b = i / size;
                 vector_type vec;
                 v_load(vec, src[i]);
                 v_store(dst[b * stride + offset + (i - b * size)], vec);
@@ -325,10 +326,10 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace kernels {
                               const raw::concat_pieces_t<T, CONCAT_MAX_PIECES>& pieces, int npieces, index_type max_size)
     {
         auto kernel = raw::concat_pieces<T, V, CONCAT_MAX_PIECES>;
-        const int block = 256;
-        const index_type max_vecs = outer * (max_size / V);
-        const int grid_x = static_cast<int>(std::max<index_type>(1, std::min<index_type>((max_vecs + block - 1) / block, 1024)));
-        auto policy = execution_policy(dim3(grid_x, npieces), dim3(block), stream);
+        const std::size_t block = 256;
+        const std::size_t max_vecs = static_cast<std::size_t>(outer) * (static_cast<std::size_t>(max_size) / V);
+        const int grid_x = static_cast<int>(std::max<std::size_t>(1, std::min<std::size_t>((max_vecs + block - 1) / block, 1024)));
+        auto policy = execution_policy(dim3(grid_x, npieces), dim3(static_cast<unsigned>(block)), stream);
         launch_kernel(kernel, policy, output, outer, block_stride, pieces);
     }
 
@@ -356,6 +357,9 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace kernels {
             {
                 const TensorView<T>& input = inputs[i];
                 CV_Assert(input.rank() == output.rank());
+                for (std::size_t d = 0; d < output.rank(); d++)
+                    if (d != axis)
+                        CV_Assert(input.get_axis_size(d) == output.get_axis_size(d));
                 const index_type size = input.get_axis_size(axis) * inner;
                 if (size == 0)
                     continue;

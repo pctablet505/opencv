@@ -162,6 +162,10 @@ void Net::Impl::clear()
     pinnedInputShapes.clear();
     fusedSnapshotValid = false;
     fusedSnapshot.clear();
+    outputPool.clear();
+#ifdef HAVE_CUDA
+    cudaOutputFloat.clear();
+#endif
 }
 
 

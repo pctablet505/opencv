@@ -24,6 +24,9 @@ static PyObject* pycvMakeTypeCh(PyObject*, PyObject *value) {
 
 static bool cv_mappable_to(const std::vector<int>& src, cv::MatShape& dst)
 {
+    if (src.size() >= (size_t)cv::MatShape::MAX_DIMS)
+        return failmsg("Expected MatShape with fewer than %d dimensions, got %zu",
+                       (int)cv::MatShape::MAX_DIMS, src.size());
     dst = cv::MatShape(src);
     return true;
 }
