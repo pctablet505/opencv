@@ -42,10 +42,8 @@ namespace cv { namespace dnn { namespace cuda4dnn {
                 csl::copyMatToTensor<T>(bias, input_bias_tensor, stream);
             }
 
-            csl::WorkspaceBuilder builder;
-            builder.require<float>(loops);
-            builder.require<float>(loops);
-            scratch_mem_in_bytes = builder.required_workspace_size();
+            CV_UNUSED(loops);
+            scratch_mem_in_bytes = 0;
         }
 
         void forward(const std::vector<cv::Ptr<BackendWrapper>>& inputs,
@@ -75,31 +73,23 @@ namespace cv { namespace dnn { namespace cuda4dnn {
             auto output_wrapper = outputs[0].dynamicCast<wrapper_type>();
             auto output = output_wrapper->getSpan();
 
+            CV_UNUSED(workspace);
             auto loops = input.size_range(0, axis);
             auto norm_size = input.size_range(axis, input.rank());
-            if (norm_size == 1) {
+            if (norm_size == 1 && bias.empty()) {
                 kernels::fill<T>(stream, output, 0.f);
                 return;
-            } else {
-                auto ws_allocator = csl::WorkspaceAllocator(workspace);
-
-                // reduce_mean_sq_diff writes every row, so no zero-fill is needed
-                auto mean = ws_allocator.get_span<float>(loops);
-                auto inv_stddev = ws_allocator.get_span<float>(loops);
-
-                kernels::reduce_mean_sq_diff<T>(stream, mean, inv_stddev, input, norm_size);
-                kernels::compute_normalization_scale(stream, inv_stddev, inv_stddev, norm_size, epsilon);
-                if (!bias.empty()) {
-                    kernels::normalize_mean_variance_layernorm<T>(stream, output, input, scale, bias, mean, inv_stddev, norm_size);
-                } else {
-                    kernels::normalize_mean_variance_layernorm<T>(stream, output, input, scale, mean, inv_stddev, norm_size);
-                }
             }
+            if (!bias.empty())
+                kernels::fused_layernorm<T>(stream, output, input, scale, bias, loops, norm_size, epsilon);
+            else
+                kernels::fused_layernorm<T>(stream, output, input, scale, csl::View<T>(), loops, norm_size, epsilon);
         }
 
         void forward(const std::vector<UMat>& inputs,
                      const std::vector<UMat>& outputs,
                      csl::Workspace& workspace) override {
+            CV_UNUSED(workspace);
             auto input = csl::viewOf<T>(inputs[0]);
 
             csl::TensorView<T> scale = input_scale_tensor.empty() ? csl::viewOf<T>(inputs[1])
@@ -114,23 +104,15 @@ namespace cv { namespace dnn { namespace cuda4dnn {
 
             auto loops = input.size_range(0, axis);
             auto norm_size = input.size_range(axis, input.rank());
-            if (norm_size == 1) {
+            if (norm_size == 1 && bias.empty()) {
                 kernels::fill<T>(stream, output, 0.f);
                 return;
             }
 
-            auto ws_allocator = csl::WorkspaceAllocator(workspace);
-
-            // reduce_mean_sq_diff writes every row, so no zero-fill is needed
-            auto mean = ws_allocator.get_span<float>(loops);
-            auto inv_stddev = ws_allocator.get_span<float>(loops);
-
-            kernels::reduce_mean_sq_diff<T>(stream, mean, inv_stddev, input, norm_size);
-            kernels::compute_normalization_scale(stream, inv_stddev, inv_stddev, norm_size, epsilon);
             if (!bias.empty())
-                kernels::normalize_mean_variance_layernorm<T>(stream, output, input, scale, bias, mean, inv_stddev, norm_size);
+                kernels::fused_layernorm<T>(stream, output, input, scale, bias, loops, norm_size, epsilon);
             else
-                kernels::normalize_mean_variance_layernorm<T>(stream, output, input, scale, mean, inv_stddev, norm_size);
+                kernels::fused_layernorm<T>(stream, output, input, scale, csl::View<T>(), loops, norm_size, epsilon);
         }
 
         std::size_t get_workspace_memory_in_bytes() const noexcept override { return scratch_mem_in_bytes; }

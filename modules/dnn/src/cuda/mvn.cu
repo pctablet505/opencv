@@ -8,6 +8,7 @@
 #include "math.hpp"
 #include "types.hpp"
 #include "atomics.hpp"
+#include "vector_traits.hpp"
 #include "block_stride_range.hpp"
 #include "grid_stride_range.hpp"
 #include "execution.hpp"
@@ -17,7 +18,9 @@
 
 #include <opencv2/core.hpp>
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 
 using namespace cv::dnn::cuda4dnn::csl;
 using namespace cv::dnn::cuda4dnn::csl::device;
@@ -326,5 +329,299 @@ void normalize_mean_variance_layernorm(const Stream& stream, Span<T> output, Vie
 template void normalize_mean_variance_layernorm(const Stream&, Span<__half> /*output*/, View<__half> /*input*/, View<__half> /*scale*/, View<__half> /*bias*/, View<float> /*means*/, View<float> /*inv_stddev*/, std::size_t);
 #endif
 template void normalize_mean_variance_layernorm(const Stream&, Span<float> /*output*/, View<float> /*input*/, View<float> /*scale*/, View<float> /*bias*/, View<float> /*means*/, View<float> /*inv_stddev*/, std::size_t);
+
+namespace layernorm_detail {
+
+    // Reduces (a, b) across the entire block and broadcasts the identical totals to every thread.
+    // Single-warp blocks (blockDim.x <= 32) skip shared memory and __syncthreads() entirely.
+    __device__ __forceinline__ void block_reduce_sum2_bcast(float& a, float& b, float* smem_a, float* smem_b) {
+#pragma unroll
+        for (int off = GPU_WARP_SIZE / 2; off > 0; off >>= 1) {
+            a += WARP_SHFL_XOR(a, off);
+            b += WARP_SHFL_XOR(b, off);
+        }
+        if (blockDim.x <= GPU_WARP_SIZE)
+            return;
+        const int tid = threadIdx.x;
+        const int lane = tid & (GPU_WARP_SIZE - 1);
+        const int wid = tid / GPU_WARP_SIZE;
+        const int nwarps = blockDim.x / GPU_WARP_SIZE;
+        if (lane == 0) {
+            smem_a[wid] = a;
+            smem_b[wid] = b;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            float va = (lane < nwarps) ? smem_a[lane] : 0.f;
+            float vb = (lane < nwarps) ? smem_b[lane] : 0.f;
+#pragma unroll
+            for (int off = GPU_WARP_SIZE / 2; off > 0; off >>= 1) {
+                va += WARP_SHFL_XOR(va, off);
+                vb += WARP_SHFL_XOR(vb, off);
+            }
+            if (lane == 0) {
+                smem_a[0] = va;
+                smem_b[0] = vb;
+            }
+        }
+        __syncthreads();
+        a = smem_a[0];
+        b = smem_b[0];
+    }
+
+    constexpr int LN_REG_BLOCK = 256;
+    constexpr int LN_2PASS_BLOCK = 512;
+    constexpr int LN_MAX_REG_ITEMS_PER_THREAD = 16;
+    constexpr std::size_t LN_MAX_REG_NORM_SIZE =
+        static_cast<std::size_t>(LN_REG_BLOCK) * LN_MAX_REG_ITEMS_PER_THREAD;
+
+    // Single-pass register-cached fused LayerNorm (norm_size <= 4096), zero scratch workspace.
+    // Preserves adaptive centered second pass when mean^2 > 64*var or m2 overflows (without re-reading VRAM).
+    template <class T, int V, int MAX_VECS, bool HasBias>
+    __global__ void fused_layernorm_reg_kernel(
+        T* output, const T* input,
+        const T* __restrict__ scale, const T* __restrict__ bias,
+        std::int64_t loops, int nvec, float norm_size_f, float inv_n, float eps)
+    {
+        using vec_t = device::vector_type<T, V>;
+        __shared__ float smem_a[32];
+        __shared__ float smem_b[32];
+        const int tid = threadIdx.x;
+        const auto* s_v = reinterpret_cast<const vec_t*>(scale);
+        const auto* b_v = HasBias ? reinterpret_cast<const vec_t*>(bias) : nullptr;
+
+        for (std::int64_t row = blockIdx.x; row < loops; row += gridDim.x) {
+            if (row != blockIdx.x && blockDim.x > GPU_WARP_SIZE)
+                __syncthreads();
+            const auto* in_v = reinterpret_cast<const vec_t*>(input) + row * nvec;
+            auto* out_v = reinterpret_cast<vec_t*>(output) + row * nvec;
+
+            float reg[MAX_VECS][V];
+            float sum = 0.f, sqr_sum = 0.f;
+#pragma unroll
+            for (int i = 0; i < MAX_VECS; ++i) {
+                const int vc = tid + i * LN_REG_BLOCK;
+                if (vc < nvec) {
+                    vec_t xv;
+                    device::v_load(xv, in_v[vc]);
+#pragma unroll
+                    for (int j = 0; j < V; ++j) {
+                        const float fx = static_cast<float>(xv.data[j]);
+                        reg[i][j] = fx;
+                        sum += fx;
+                        sqr_sum += fx * fx;
+                    }
+                }
+            }
+            block_reduce_sum2_bcast(sum, sqr_sum, smem_a, smem_b);
+
+            float mean = sum * inv_n;
+            float m2 = sqr_sum - sum * mean;
+            if (!(isfinite(m2) && mean * mean * norm_size_f <= 64.f * m2)) {
+                if (blockDim.x > GPU_WARP_SIZE)
+                    __syncthreads();
+                float diff_sum = 0.f, diff_sq = 0.f;
+#pragma unroll
+                for (int i = 0; i < MAX_VECS; ++i) {
+                    const int vc = tid + i * LN_REG_BLOCK;
+                    if (vc < nvec) {
+#pragma unroll
+                        for (int j = 0; j < V; ++j) {
+                            const float d = reg[i][j] - mean;
+                            diff_sum += d;
+                            diff_sq += d * d;
+                        }
+                    }
+                }
+                block_reduce_sum2_bcast(diff_sum, diff_sq, smem_a, smem_b);
+                const float dmean = diff_sum * inv_n;
+                mean += dmean;
+                m2 = diff_sq - diff_sum * dmean;
+            }
+            const float inv_std = rsqrtf((m2 < 0.f ? 0.f : m2) * inv_n + eps);
+
+#pragma unroll
+            for (int i = 0; i < MAX_VECS; ++i) {
+                const int vc = tid + i * LN_REG_BLOCK;
+                if (vc < nvec) {
+                    vec_t sv, bv, ov;
+                    device::v_load(sv, s_v[vc]);
+                    if (HasBias)
+                        device::v_load(bv, b_v[vc]);
+#pragma unroll
+                    for (int j = 0; j < V; ++j) {
+                        const float y = (reg[i][j] - mean) * (static_cast<float>(sv.data[j]) * inv_std);
+                        ov.data[j] = static_cast<T>(HasBias ? (y + static_cast<float>(bv.data[j])) : y);
+                    }
+                    device::v_store(out_v[vc], ov);
+                }
+            }
+        }
+    }
+
+    // Streaming fused LayerNorm for large rows (norm_size > 4096), zero scratch workspace.
+    template <class T, int V, bool HasBias>
+    __global__ void fused_layernorm_2pass_kernel(
+        T* output, const T* input,
+        const T* __restrict__ scale, const T* __restrict__ bias,
+        std::int64_t loops, std::size_t nvec, float norm_size_f, float inv_n, float eps)
+    {
+        using vec_t = device::vector_type<T, V>;
+        __shared__ float smem_a[32];
+        __shared__ float smem_b[32];
+        const int tid = threadIdx.x;
+        const auto* s_v = reinterpret_cast<const vec_t*>(scale);
+        const auto* b_v = HasBias ? reinterpret_cast<const vec_t*>(bias) : nullptr;
+
+        for (std::int64_t row = blockIdx.x; row < loops; row += gridDim.x) {
+            if (row != blockIdx.x)
+                __syncthreads();
+            const auto* in_v = reinterpret_cast<const vec_t*>(input) + row * static_cast<std::int64_t>(nvec);
+            auto* out_v = reinterpret_cast<vec_t*>(output) + row * static_cast<std::int64_t>(nvec);
+
+            float sum = 0.f, sqr_sum = 0.f;
+            for (std::size_t vc = tid; vc < nvec; vc += blockDim.x) {
+                vec_t xv;
+                device::v_load(xv, in_v[vc]);
+#pragma unroll
+                for (int j = 0; j < V; ++j) {
+                    const float fx = static_cast<float>(xv.data[j]);
+                    sum += fx;
+                    sqr_sum += fx * fx;
+                }
+            }
+            block_reduce_sum2_bcast(sum, sqr_sum, smem_a, smem_b);
+
+            float mean = sum * inv_n;
+            float m2 = sqr_sum - sum * mean;
+            if (!(isfinite(m2) && mean * mean * norm_size_f <= 64.f * m2)) {
+                __syncthreads();
+                float diff_sum = 0.f, diff_sq = 0.f;
+                for (std::size_t vc = tid; vc < nvec; vc += blockDim.x) {
+                    vec_t xv;
+                    device::v_load(xv, in_v[vc]);
+#pragma unroll
+                    for (int j = 0; j < V; ++j) {
+                        const float d = static_cast<float>(xv.data[j]) - mean;
+                        diff_sum += d;
+                        diff_sq += d * d;
+                    }
+                }
+                block_reduce_sum2_bcast(diff_sum, diff_sq, smem_a, smem_b);
+                const float dmean = diff_sum * inv_n;
+                mean += dmean;
+                m2 = diff_sq - diff_sum * dmean;
+            }
+            const float inv_std = rsqrtf((m2 < 0.f ? 0.f : m2) * inv_n + eps);
+
+            for (std::size_t vc = tid; vc < nvec; vc += blockDim.x) {
+                vec_t xv, sv, bv, ov;
+                device::v_load(xv, in_v[vc]);
+                device::v_load(sv, s_v[vc]);
+                if (HasBias)
+                    device::v_load(bv, b_v[vc]);
+#pragma unroll
+                for (int j = 0; j < V; ++j) {
+                    const float y = (static_cast<float>(xv.data[j]) - mean) * (static_cast<float>(sv.data[j]) * inv_std);
+                    ov.data[j] = static_cast<T>(HasBias ? (y + static_cast<float>(bv.data[j])) : y);
+                }
+                device::v_store(out_v[vc], ov);
+            }
+        }
+    }
+
+    template <class T, int V, bool HasBias>
+    void launch_layernorm(const Stream& stream, T* out_p, const T* in_p,
+                          const T* s_p, const T* b_p,
+                          std::int64_t n_rows, std::size_t norm_size, float eps)
+    {
+        static_assert(LN_MAX_REG_ITEMS_PER_THREAD % V == 0, "LN_MAX_REG_ITEMS_PER_THREAD must be divisible by V");
+        constexpr int FULL_VECS = LN_MAX_REG_ITEMS_PER_THREAD / V;
+        const unsigned int grid = static_cast<unsigned int>(std::min<std::int64_t>(n_rows, 65535LL));
+        const std::size_t nvec = norm_size / V;
+        const float norm_size_f = static_cast<float>(norm_size);
+        const float inv_n = 1.f / norm_size_f;
+
+        if (norm_size <= LN_MAX_REG_NORM_SIZE) {
+            const int nvec_i = static_cast<int>(nvec);
+            CV_Assert(nvec_i <= FULL_VECS * LN_REG_BLOCK);
+            if (nvec_i <= LN_REG_BLOCK) {
+                const unsigned int block = static_cast<unsigned int>(
+                    std::min<int>(LN_REG_BLOCK, std::max<int>(32, ((nvec_i + 31) / 32) * 32)));
+                auto policy = execution_policy(dim3(grid), dim3(block), stream);
+                auto kernel = fused_layernorm_reg_kernel<T, V, 1, HasBias>;
+                launch_kernel(kernel, policy, out_p, in_p, s_p, b_p, n_rows, nvec_i, norm_size_f, inv_n, eps);
+            } else if (FULL_VECS > 2 && nvec_i <= 2 * LN_REG_BLOCK) {
+                auto policy = execution_policy(dim3(grid), dim3(LN_REG_BLOCK), stream);
+                auto kernel = fused_layernorm_reg_kernel<T, V, 2, HasBias>;
+                launch_kernel(kernel, policy, out_p, in_p, s_p, b_p, n_rows, nvec_i, norm_size_f, inv_n, eps);
+            } else {
+                auto policy = execution_policy(dim3(grid), dim3(LN_REG_BLOCK), stream);
+                auto kernel = fused_layernorm_reg_kernel<T, V, FULL_VECS, HasBias>;
+                launch_kernel(kernel, policy, out_p, in_p, s_p, b_p, n_rows, nvec_i, norm_size_f, inv_n, eps);
+            }
+        } else {
+            auto policy = execution_policy(dim3(grid), dim3(LN_2PASS_BLOCK), stream);
+            auto kernel = fused_layernorm_2pass_kernel<T, V, HasBias>;
+            launch_kernel(kernel, policy, out_p, in_p, s_p, b_p, n_rows, nvec, norm_size_f, inv_n, eps);
+        }
+    }
+
+    template <class T, bool HasBias>
+    void dispatch_layernorm(const Stream& stream, Span<T> output, View<T> input,
+                            View<T> scale, View<T> bias,
+                            std::size_t loops, std::size_t norm_size, float eps)
+    {
+        T* out_p = output.data().get();
+        const T* in_p = input.data().get();
+        const T* s_p = scale.data().get();
+        const T* b_p = HasBias ? bias.data().get() : nullptr;
+        const std::int64_t n_rows = static_cast<std::int64_t>(loops);
+
+        auto aligned = [&](std::size_t V) {
+            return (norm_size % V == 0) &&
+                   is_fully_aligned<T>(output, V) &&
+                   is_fully_aligned<T>(input, V) &&
+                   is_fully_aligned<T>(scale, V) &&
+                   (!HasBias || is_fully_aligned<T>(bias, V));
+        };
+
+        constexpr std::size_t V16 = 16 / sizeof(T);
+        if (aligned(V16)) {
+            launch_layernorm<T, static_cast<int>(V16), HasBias>(stream, out_p, in_p, s_p, b_p, n_rows, norm_size, eps);
+        } else if (V16 > 4 && aligned(4)) {
+            launch_layernorm<T, 4, HasBias>(stream, out_p, in_p, s_p, b_p, n_rows, norm_size, eps);
+        } else if (aligned(2)) {
+            launch_layernorm<T, 2, HasBias>(stream, out_p, in_p, s_p, b_p, n_rows, norm_size, eps);
+        } else {
+            launch_layernorm<T, 1, HasBias>(stream, out_p, in_p, s_p, b_p, n_rows, norm_size, eps);
+        }
+    }
+
+} // namespace layernorm_detail
+
+template <class T>
+void fused_layernorm(const Stream& stream, Span<T> output, View<T> input,
+                     View<T> scale, View<T> bias,
+                     std::size_t loops, std::size_t norm_size, float eps)
+{
+    if (loops == 0 || norm_size == 0)
+        return;
+
+    CV_Assert(output.size() == input.size());
+    CV_Assert(static_cast<std::size_t>(input.size()) == loops * norm_size);
+    CV_Assert(static_cast<std::size_t>(scale.size()) == norm_size);
+    if (!bias.empty()) {
+        CV_Assert(static_cast<std::size_t>(bias.size()) == norm_size);
+        layernorm_detail::dispatch_layernorm<T, true>(stream, output, input, scale, bias, loops, norm_size, eps);
+    } else {
+        layernorm_detail::dispatch_layernorm<T, false>(stream, output, input, scale, bias, loops, norm_size, eps);
+    }
+}
+
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 530)
+template void fused_layernorm<__half>(const Stream&, Span<__half>, View<__half>, View<__half>, View<__half>, std::size_t, std::size_t, float);
+#endif
+template void fused_layernorm<float>(const Stream&, Span<float>, View<float>, View<float>, View<float>, std::size_t, std::size_t, float);
 
 }}}} /* namespace cv::dnn::cuda4dnn::kernels */
