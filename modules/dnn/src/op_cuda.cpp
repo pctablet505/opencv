@@ -33,6 +33,7 @@ public:
 
     void finalize(InputArrayOfArrays inputs, OutputArrayOfArrays outputs) CV_OVERRIDE
     {
+        impl->preferableTarget = preferableTarget;
         impl->finalize(inputs, outputs);
         // the engine re-finalizes on a new input signature; initCUDA() must see the new shapes
         node.release();

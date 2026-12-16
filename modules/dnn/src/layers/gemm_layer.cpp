@@ -365,8 +365,8 @@ public:
 
         LayerGemmOpMode mode = getOpMode(inputs.size(), blobs.size());
 
-        // pack B if it is const
-        if (constB(mode) && blobs[0].data != last_packed_blob_data) {
+        // pack B if it is const (skip CPU GEMM weight packing when executing on CUDA)
+        if (!IS_DNN_CUDA_TARGET(preferableTarget) && constB(mode) && blobs[0].data != last_packed_blob_data) {
             packed_B.clear();
             packed_B.shrink_to_fit();
             thin_packed_B.clear();

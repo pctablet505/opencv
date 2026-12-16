@@ -1658,10 +1658,17 @@ void Net::Impl::cudaUploadArg(Arg arg, const Mat& hostMat)
     Mat src = asAtLeast1D(hostMat);
     UMat& g = getCudaArgBuffer(arg, src);
     if (cudaArgHostDirty[idx]) {
-        Mat converted;
-        if (g.type() != src.type())
-            src.convertTo(converted, CV_MAT_DEPTH(g.type()));
-        const Mat& staged = converted.empty() ? src : converted;
+        const Mat* stagedPtr = &src;
+        if (g.type() != src.type()) {
+            if ((int)cudaInputStaging.size() <= idx)
+                cudaInputStaging.resize(idx + 1);
+            Mat& st = cudaInputStaging[idx];
+            st.allocator = cv::cuda::HostMem::getAllocator(cv::cuda::HostMem::PAGE_LOCKED);
+            st.fit(src.shape(), g.type());
+            src.convertTo(st, CV_MAT_DEPTH(g.type()));
+            stagedPtr = &st;
+        }
+        const Mat& staged = *stagedPtr;
         CV_Assert(staged.isContinuous() && g.isContinuous());
         CV_Assert(staged.total() == g.total() && staged.elemSize() == g.elemSize());
         std::size_t nbytes = staged.total() * staged.elemSize();

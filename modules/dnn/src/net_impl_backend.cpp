@@ -327,6 +327,7 @@ void Net::Impl::setPreferableBackend(Net& net, int backendId)
                 outputPool.clear();
 #ifdef HAVE_CUDA
                 cudaOutputFloat.clear();
+                cudaInputStaging.clear();
 #endif
             }
             return;
@@ -391,6 +392,7 @@ void Net::Impl::setPreferableTarget(int targetId)
                 outputPool.clear();
 #ifdef HAVE_CUDA
                 cudaOutputFloat.clear();
+                cudaInputStaging.clear();
 #endif
             }
             return;

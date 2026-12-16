@@ -335,6 +335,7 @@ struct Net::Impl : public detail::NetImplBase
     std::vector<uchar> cudaArgDeviceDirty;  // 1: device copy is authoritative -> needs D2H before host read
     std::vector<UMat> cudaTempBuffers;
     std::vector<UMat> cudaOutputFloat;  // FP16 target: a main-graph output widened to float on the device
+    std::vector<Mat> cudaInputStaging;  // persistent pinned staging buffers for converting H2D uploads (e.g. FP16)
     bool cudaPoolTemps = false;
     // the main graph's forward recorded as one CUDA Graph, and the input shapes it was recorded for
     cudaGraphExec_t cudaGraphExec = nullptr;

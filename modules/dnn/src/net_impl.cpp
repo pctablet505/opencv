@@ -165,6 +165,7 @@ void Net::Impl::clear()
     outputPool.clear();
 #ifdef HAVE_CUDA
     cudaOutputFloat.clear();
+    cudaInputStaging.clear();
 #endif
 }
 

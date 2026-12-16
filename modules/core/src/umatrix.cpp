@@ -1314,7 +1314,20 @@ void UMat::copyTo(OutputArray _dst) const
 #ifdef HAVE_CUDA
     if (_dst.isGpuMat())
     {
-        // Mat::copyTo() handles the empty source, the 2D check and the allocation
+        if (u && u->currAllocator == cuda::getCudaAllocator() && !u->deviceCopyObsolete() &&
+            dims == 2 && !empty() && u->handle &&
+            (!_dst.fixedType() || _dst.type() == type()))
+        {
+            cuda::GpuMat& d = _dst.getGpuMatRef();
+            d.create(rows, cols, type());
+            const uchar* srcPtr = static_cast<const uchar*>(u->handle) + offset;
+            cudaSafeCall(cudaMemcpy2D(d.data, d.step, srcPtr, step.p[0],
+                                      static_cast<size_t>(cols) * elemSize(),
+                                      static_cast<size_t>(rows),
+                                      cudaMemcpyDeviceToDevice));
+            return;
+        }
+        // Mat::copyTo() handles the empty source, the 2D check, type conversion and host-backed UMats
         getMat(ACCESS_READ).copyTo(_dst);
         return;
     }
