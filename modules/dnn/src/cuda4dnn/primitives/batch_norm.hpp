@@ -19,8 +19,8 @@ namespace cv { namespace dnn { namespace cuda4dnn {
     template <class T>
     class BatchNormOp final : public CUDABackendNode {
     public:
-        BatchNormOp(csl::Stream stream_, const cv::Mat& weights, const cv::Mat& bias)
-            : stream(std::move(stream_))
+        BatchNormOp(csl::Stream stream_, const cv::Mat& weights, const cv::Mat& bias, bool fused_relu = false)
+            : stream(std::move(stream_)), fusedReLU(fused_relu)
         {
             biasTensor = csl::makeTensorHeader<T>(bias);
             csl::copyMatToTensor<T>(bias, biasTensor, stream);
@@ -40,12 +40,16 @@ namespace cv { namespace dnn { namespace cuda4dnn {
             auto output = csl::spanOf<T>(outputs[0]);
 
             std::size_t inner_size = input.size_range(2, input.rank());
-            kernels::scaleN_with_biasN<T>(stream, output, input, inner_size, weightsTensor, biasTensor);
+            if (fusedReLU)
+                kernels::scaleN_with_biasN_relu<T>(stream, output, input, inner_size, weightsTensor, biasTensor);
+            else
+                kernels::scaleN_with_biasN<T>(stream, output, input, inner_size, weightsTensor, biasTensor);
         }
 
     private:
         csl::Stream stream;
         csl::Tensor<T> weightsTensor, biasTensor;
+        bool fusedReLU = false;
     };
 
 }}} /* namespace cv::dnn::cuda4dnn */

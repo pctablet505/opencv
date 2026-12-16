@@ -382,23 +382,34 @@ public:
         return static_cast<BatchNorm2LayerImpl*>(self)->absorbAffine(expr);
     }
 
-    //! Folds a following Mul/Add by constants into scale and bias.
+    //! Folds a following Mul/Add by constants (and optional trailing ReLU) into scale, bias, and fusedReLU.
     bool absorbAffine(const Ptr<AdjacencyGraph>& expr)
     {
         const int C = (int)scale.total();
-        if (!expr || expr->size() < 2 || !expr->tensorArgs.empty() || inputs.size() != 1 ||
+        if (fusedReLU || !expr || expr->size() < 2 || !expr->tensorArgs.empty() || inputs.size() != 1 ||
             C == 0 || (int)bias.total() != C)
             return false;
         const std::vector<FusionNode>& nd = expr->nodes();
         if (nd[0].op != FusionEltwiseOp::INPUT)
             return false;
 
+        int cur = expr->outputNode();
+        bool wantReLU = false;
+        if (nd[cur].op == FusionEltwiseOp::MAX && nd[cur].inputs.size() == 2 &&
+            nd[nd[cur].inputs[1]].op == FusionEltwiseOp::CONST &&
+            nd[nd[cur].inputs[1]].scalar == 0.f) {
+            wantReLU = true;
+            cur = nd[cur].inputs[0];
+        }
+
         // x*a+b then *c+d is x*(a*c) + (b*c+d)
         std::vector<float> s(C, 1.f), t(C, 0.f), v(C);
-        for (int cur = expr->outputNode(); cur != 0;) {
+        bool hasAffine = false;
+        while (cur != 0) {
             bool isMul = nd[cur].op == FusionEltwiseOp::MUL;
             if ((!isMul && nd[cur].op != FusionEltwiseOp::ADD) || !constTerm(*expr, cur, v))
                 return false;
+            hasAffine = true;
             for (int c = 0; c < C; c++) {
                 if (isMul)
                     s[c] *= v[c];
@@ -406,12 +417,15 @@ public:
                     t[c] += v[c]*s[c];
             }
         }
-        float* sc = scale.ptr<float>();
-        float* b = bias.ptr<float>();
-        for (int c = 0; c < C; c++) {
-            sc[c] *= s[c];
-            b[c] = b[c]*s[c] + t[c];
+        if (hasAffine) {
+            float* sc = scale.ptr<float>();
+            float* b = bias.ptr<float>();
+            for (int c = 0; c < C; c++) {
+                sc[c] *= s[c];
+                b[c] = b[c]*s[c] + t[c];
+            }
         }
+        fusedReLU = wantReLU;
         return true;
     }
 
@@ -451,7 +465,7 @@ public:
     static bool ownedBuffersOp(const Layer* self, std::vector<Mat>& out)
     {
         const BatchNorm2LayerImpl* l = static_cast<const BatchNorm2LayerImpl*>(self);
-        if (l->inputs.size() != 1)
+        if (l->fusedReLU || l->inputs.size() != 1)
             return false;
         if (l->scale.empty() || l->bias.empty() || l->scale.total() != l->bias.total())
             return false;
@@ -470,7 +484,7 @@ public:
 
     bool unfoldMath(LayerMath& r, const ConstOperand& side) const
     {
-        if (side.count != 2 || !side.at(0).isBuffer() || !side.at(1).isBuffer())
+        if (fusedReLU || side.count != 2 || !side.at(0).isBuffer() || !side.at(1).isBuffer())
             return false;
 
         const int s      = r.perChannelConstant(side.at(0).bufferId);
@@ -500,7 +514,7 @@ public:
         Mat scale, bias;
         getScaleBias(scale, bias);  // per-channel FP32 scale and shift
         return make_cuda_node<cuda4dnn::BatchNormOp>(
-            preferableTarget, std::move(context->stream), scale, bias);
+            preferableTarget, std::move(context->stream), scale, bias, fusedReLU);
     }
 #endif
 
@@ -599,6 +613,24 @@ public:
     {
         auto netimpl_ = getNetImpl(this);
         batchnorm(inp, out, scale, bias, netimpl_->originalLayout);
+        if (fusedReLU) {
+            const size_t total = out.total();
+            if (out.type() == CV_32F) {
+                float* p = out.ptr<float>();
+                for (size_t i = 0; i < total; i++)
+                    if (!(p[i] > 0.f)) p[i] = 0.f;
+            } else if (out.type() == CV_16F) {
+                hfloat* p = out.ptr<hfloat>();
+                const hfloat z(0.f);
+                for (size_t i = 0; i < total; i++)
+                    if (!(float(p[i]) > 0.f)) p[i] = z;
+            } else if (out.type() == CV_16BF) {
+                bfloat* p = out.ptr<bfloat>();
+                const bfloat z(0.f);
+                for (size_t i = 0; i < total; i++)
+                    if (!(float(p[i]) > 0.f)) p[i] = z;
+            }
+        }
     }
 
     virtual bool freezeScaleBias() CV_OVERRIDE
@@ -628,6 +660,7 @@ public:
     }
 
     Mat scale, bias;
+    bool fusedReLU = false;
 };
 
 void BatchNorm2Layer::getScaleBias(InputArray scale_, InputArray bias_,

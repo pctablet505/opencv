@@ -286,6 +286,11 @@ struct FuseBNPass
     {
         if (bn->inputs.size() != 1)
             return false;   // constArgs() freezes a const-parameter BN down to one input
+        // Refuse if the BN already absorbed a non-linear activation (e.g. ReLU on an earlier prepareForInference).
+        const FusionOps* bnOps = fusionOpsFor(bn);
+        std::vector<Mat> owned;
+        if (bnOps && bnOps->ownedBuffers && !bnOps->ownedBuffers(bn, owned))
+            return false;
         Mat scale, shift;
         bn->getScaleBias(scale, shift);
         if (scale.empty() || shift.empty())

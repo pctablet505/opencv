@@ -8,6 +8,7 @@
 #include "functors.hpp"
 #include "types.hpp"
 #include "vector_traits.hpp"
+#include "fast_divmod.hpp"
 #include "grid_stride_range.hpp"
 #include "execution.hpp"
 
@@ -21,7 +22,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace kernels {
 
 namespace raw {
     template <class T, class EltwiseOp, class ActivationOp, std::size_t N>
-    __global__ void biasN_eltwise_op_generic_op_inplace_vec(Span<T> inplace_output, size_type inner_size, View<T> bias, View<T> eltwise, const typename EltwiseOp::Params eltwise_params, const typename ActivationOp::Params act_params) {
+    __global__ void biasN_eltwise_op_generic_op_inplace_vec(Span<T> inplace_output, fast_divmod inner_dm, fast_divmod bias_dm, View<T> bias, View<T> eltwise, const typename EltwiseOp::Params eltwise_params, const typename ActivationOp::Params act_params) {
         using vector_type = get_vector_type_t<T, N>;
 
         auto inplace_output_vPtr = vector_type::get_pointer(inplace_output.data());
@@ -31,7 +32,7 @@ namespace raw {
         ActivationOp activation_op(act_params);
 
         for (auto i : grid_stride_range(inplace_output.size() / vector_type::size())) {
-            const index_type bias_idx = (i / inner_size) % bias.size();
+            const index_type bias_idx = bias_dm.mod(inner_dm.div(static_cast<int>(i)));
 
             vector_type output_vec, eltwise_vec;
             v_load(output_vec, inplace_output_vPtr[i]);
@@ -52,7 +53,10 @@ void launch_vectorized_biasN_eltwise_op_generic_op_inplace(const Stream& stream,
 
     auto kernel = raw::biasN_eltwise_op_generic_op_inplace_vec<T, EltwiseOp, ActivationOp, N>;
     auto policy = make_policy(kernel, inplace_output.size() / N, 0, stream);
-    launch_kernel(kernel, policy, inplace_output, inner_size / N, bias, eltwise, eltwise_params, act_params);
+    launch_kernel(kernel, policy, inplace_output,
+                  fast_divmod(static_cast<int>(inner_size / N)),
+                  fast_divmod(static_cast<int>(bias.size())),
+                  bias, eltwise, eltwise_params, act_params);
 }
 
 template <class T, class EltwiseOp, class ActivationOp> static
@@ -109,6 +113,11 @@ void biasN_eltwise_sum_2_power_inplace(const Stream& stream, Span<T> inplace_out
     biasN_eltwise_op_generic_op_inplace<T, SumFunctor<T>, PowerFunctor<T>>(stream, inplace_output, inner_size, bias, eltwise, {}, {exp, scale, shift});
 }
 
+template <class T>
+void biasN_eltwise_sum_2_hardswish_inplace(const Stream& stream, Span<T> inplace_output, std::size_t inner_size, View<T> bias, View<T> eltwise) {
+    biasN_eltwise_op_generic_op_inplace<T, SumFunctor<T>, HardSwishFunctor<T>>(stream, inplace_output, inner_size, bias, eltwise);
+}
+
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 530)
 template void biasN_eltwise_sum_2_identity_inplace<__half>(const Stream&, Span<__half>, std::size_t, View<__half>, View<__half>);
 template void biasN_eltwise_sum_2_relu_inplace<__half>(const Stream&, Span<__half>, std::size_t, View<__half>, View<__half>, __half);
@@ -118,6 +127,7 @@ template void biasN_eltwise_sum_2_swish_inplace<__half>(const Stream&, Span<__ha
 template void biasN_eltwise_sum_2_mish_inplace<__half>(const Stream&, Span<__half>, std::size_t, View<__half>, View<__half>);
 template void biasN_eltwise_sum_2_sigmoid_inplace<__half>(const Stream&, Span<__half>, std::size_t, View<__half>, View<__half>);
 template void biasN_eltwise_sum_2_power_inplace<__half>(const Stream&, Span<__half>, std::size_t, View<__half>, View<__half>, __half, __half, __half);
+template void biasN_eltwise_sum_2_hardswish_inplace<__half>(const Stream&, Span<__half>, std::size_t, View<__half>, View<__half>);
 #endif
 
 template void biasN_eltwise_sum_2_identity_inplace<float>(const Stream&, Span<float>, std::size_t, View<float>, View<float>);
@@ -128,5 +138,6 @@ template void biasN_eltwise_sum_2_swish_inplace<float>(const Stream&, Span<float
 template void biasN_eltwise_sum_2_mish_inplace<float>(const Stream&, Span<float>, std::size_t, View<float>, View<float>);
 template void biasN_eltwise_sum_2_sigmoid_inplace<float>(const Stream&, Span<float>, std::size_t, View<float>, View<float>);
 template void biasN_eltwise_sum_2_power_inplace<float>(const Stream&, Span<float>, std::size_t, View<float>, View<float>, float, float, float);
+template void biasN_eltwise_sum_2_hardswish_inplace<float>(const Stream&, Span<float>, std::size_t, View<float>, View<float>);
 
 }}}} /* namespace cv::dnn::cuda4dnn::kernels */

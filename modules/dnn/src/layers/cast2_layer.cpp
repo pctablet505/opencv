@@ -506,7 +506,32 @@ private:
         }
         return CV_MAT_DEPTH(inputs[0]);
     }
+
+public:
+    bool isIdentityCastForTypes(int inType0, int inType1) const
+    {
+        if (inType0 < 0)
+            return false;
+        const bool exotic = hasToParam && onnx_dtype::isExotic(toOnnxType_);
+        if (exotic)
+            return false;
+        int targetDepth = -1;
+        if (hasToParam)
+            targetDepth = toCvDepth_;
+        else if (inType1 >= 0)
+            targetDepth = CV_MAT_DEPTH(inType1);
+        if (targetDepth < 0)
+            return false;
+        const int inDepth = CV_MAT_DEPTH(inType0);
+        return targetDepth == inDepth && resolveStorageDepth(targetDepth, false) == targetDepth;
+    }
 };
+
+bool isIdentityCast2(const Layer* layer, int inType0, int inType1)
+{
+    const Cast2LayerImpl* cast = dynamic_cast<const Cast2LayerImpl*>(layer);
+    return cast && cast->isIdentityCastForTypes(inType0, inType1);
+}
 
 Ptr<Cast2Layer> Cast2Layer::create(const LayerParams& params)
 {

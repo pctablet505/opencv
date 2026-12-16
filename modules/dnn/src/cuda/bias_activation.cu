@@ -8,6 +8,7 @@
 #include "functors.hpp"
 #include "types.hpp"
 #include "vector_traits.hpp"
+#include "fast_divmod.hpp"
 #include "grid_stride_range.hpp"
 #include "execution.hpp"
 
@@ -21,7 +22,7 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace kernels {
 
 namespace raw {
     template <class T, class ActivationOp, std::size_t N>
-    __global__ void biasN_generic_op_inplace_vec(Span<T> inplace_output, size_type inner_size, View<T> bias, const typename ActivationOp::Params params) {
+    __global__ void biasN_generic_op_inplace_vec(Span<T> inplace_output, fast_divmod inner_dm, fast_divmod bias_dm, View<T> bias, const typename ActivationOp::Params params) {
         using vector_type = get_vector_type_t<T, N>;
 
         auto inplace_output_vPtr = vector_type::get_pointer(inplace_output.data());
@@ -29,7 +30,7 @@ namespace raw {
         ActivationOp activation_op(params);
 
         for (auto i : grid_stride_range(inplace_output.size() / vector_type::size())) {
-            const index_type bias_idx = (i / inner_size) % bias.size();
+            const index_type bias_idx = bias_dm.mod(inner_dm.div(static_cast<int>(i)));
 
             vector_type vec;
             v_load(vec, inplace_output_vPtr[i]);
@@ -49,7 +50,10 @@ void launch_vectorized_biasN_generic_op_inplace(const Stream& stream, Span<T> in
 
     auto kernel = raw::biasN_generic_op_inplace_vec<T, ActivationOp, N>;
     auto policy = make_policy(kernel, inplace_output.size() / N, 0, stream);
-    launch_kernel(kernel, policy, inplace_output, inner_size / N, bias, params);
+    launch_kernel(kernel, policy, inplace_output,
+                  fast_divmod(static_cast<int>(inner_size / N)),
+                  fast_divmod(static_cast<int>(bias.size())),
+                  bias, params);
 }
 
 template <class T, class ActivationOp> static
@@ -99,6 +103,11 @@ void biasN_power_inplace(const Stream& stream, Span<T> inplace_output, std::size
     biasN_generic_op_inplace<T, PowerFunctor<T>>(stream, inplace_output, inner_size, bias, {power, scale, shift});
 }
 
+template <class T>
+void biasN_hardswish_inplace(const Stream& stream, Span<T> inplace_output, std::size_t inner_size, View<T> bias) {
+    biasN_generic_op_inplace<T, HardSwishFunctor<T>>(stream, inplace_output, inner_size, bias);
+}
+
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 530)
 template void biasN_relu_inplace<__half>(const Stream&, Span<__half>, std::size_t, View<__half>, __half);
 template void biasN_clipped_relu_inplace<__half>(const Stream&, Span<__half>, std::size_t, View<__half>, __half, __half);
@@ -107,6 +116,7 @@ template void biasN_swish_inplace<__half>(const Stream&, Span<__half>, std::size
 template void biasN_mish_inplace<__half>(const Stream&, Span<__half>, std::size_t, View<__half>);
 template void biasN_sigmoid_inplace<__half>(const Stream&, Span<__half>, std::size_t, View<__half>);
 template void biasN_power_inplace<__half>(const Stream&, Span<__half>, std::size_t, View<__half>, __half, __half, __half);
+template void biasN_hardswish_inplace<__half>(const Stream&, Span<__half>, std::size_t, View<__half>);
 #endif
 
 template void biasN_relu_inplace<float>(const Stream&, Span<float>, std::size_t, View<float>, float);
@@ -116,5 +126,6 @@ template void biasN_swish_inplace<float>(const Stream&, Span<float>, std::size_t
 template void biasN_mish_inplace<float>(const Stream&, Span<float>, std::size_t, View<float>);
 template void biasN_sigmoid_inplace<float>(const Stream&, Span<float>, std::size_t, View<float>);
 template void biasN_power_inplace<float>(const Stream&, Span<float>, std::size_t, View<float>, float, float, float);
+template void biasN_hardswish_inplace<float>(const Stream&, Span<float>, std::size_t, View<float>);
 
 }}}} /* namespace cv::dnn::cuda4dnn::kernels */

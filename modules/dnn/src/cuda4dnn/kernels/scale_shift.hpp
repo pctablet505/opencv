@@ -34,6 +34,13 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace kernels {
         csl::TensorView<T> input, std::size_t inner_size,
         csl::TensorView<T> weights, csl::TensorView<T> bias);
 
+    template <class T>
+    void scaleN_with_biasN_relu(
+        const csl::Stream& stream,
+        csl::TensorSpan<T> output,
+        csl::TensorView<T> input, std::size_t inner_size,
+        csl::TensorView<T> weights, csl::TensorView<T> bias);
+
 }}}} /* namespace cv::dnn::cuda4dnn::kernels */
 
 #endif /* OPENCV_DNN_SRC_CUDA4DNN_KERNELS_SCALE_HPP */

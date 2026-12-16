@@ -9,6 +9,9 @@
 #include "adjacency_graph.hpp"
 
 namespace cv { namespace dnn {
+
+bool isIdentityCast2(const Layer* layer, int inType0, int inType1);
+
 CV__DNN_INLINE_NS_BEGIN
 
 using std::vector;
@@ -496,6 +499,140 @@ bool fuseChainsInGraph(Net::Impl& net, const Ptr<Graph>& graph,
 
 } // namespace
 
+void collectProtectedArgs(const Ptr<Graph>& g, std::set<int>& out, bool collectAllInputs)
+{
+    if (!g)
+        return;
+    for (Arg a : g->inputs())
+        if (a.idx > 0) out.insert(a.idx);
+    for (Arg a : g->outputs())
+        if (a.idx > 0) out.insert(a.idx);
+    for (const Ptr<LayerInfo>& op : g->prog()) {
+        if (!op)
+            continue;
+        if (collectAllInputs) {
+            for (Arg a : op->inputs)
+                if (a.idx > 0) out.insert(a.idx);
+            for (Arg a : op->outputs)
+                if (a.idx > 0) out.insert(a.idx);
+        }
+        if (const vector<Ptr<Graph> >* subs = op->subgraphs()) {
+            for (const Ptr<Graph>& sub : *subs)
+                collectProtectedArgs(sub, out, true);
+        }
+    }
+}
+
+void eliminateIdentityOpsInGraph(Net::Impl& net, const Ptr<Graph>& graph,
+                                 const std::set<int>& protectedArgs)
+{
+    if (!graph)
+        return;
+    const vector<Ptr<LayerInfo> >& prog = graph->prog();
+    if (prog.empty())
+        return;
+
+    const size_t nargs = net.args.size();
+    vector<int> argType(nargs, -1);
+    for (size_t i = 0; i < nargs; i++)
+        argType[i] = net.args[i].type;
+
+    vector<Arg> alias(nargs);
+    for (size_t i = 0; i < nargs; i++)
+        alias[i] = Arg((int)i);
+    auto resolve = [&](Arg a) -> Arg {
+        while (a.idx > 0 && (size_t)a.idx < alias.size() && alias[a.idx].idx != a.idx)
+            a = alias[a.idx];
+        return a;
+    };
+
+    vector<Ptr<LayerInfo> > newprog;
+    newprog.reserve(prog.size());
+    bool changed = false;
+
+    for (const Ptr<LayerInfo>& op : prog) {
+        if (!op)
+            continue;
+        if (vector<Ptr<Graph> >* subs = op->subgraphs()) {
+            for (Ptr<Graph>& sub : *subs)
+                eliminateIdentityOpsInGraph(net, sub, protectedArgs);
+        }
+
+        for (Arg& inp : op->inputs) {
+            if (inp.idx > 0)
+                inp = resolve(inp);
+        }
+
+        bool drop = false;
+        if (op->outputs.size() == 1 && !op->subgraphs()) {
+            const Arg out = op->outputs[0];
+            if (out.idx > 0 && (size_t)out.idx < nargs &&
+                net.argKind(out) == DNN_ARG_TEMP && !protectedArgs.count(out.idx))
+            {
+                if (op->type == "Concat2" && op->inputs.size() == 1 &&
+                    op->inputs[0].idx > 0 && op->inputs[0].idx != out.idx)
+                {
+                    alias[out.idx] = op->inputs[0];
+                    argType[out.idx] = argType[op->inputs[0].idx];
+                    drop = true;
+                }
+                else if (op->type == "Cast2" && (op->inputs.size() == 1 || op->inputs.size() == 2) &&
+                         op->inputs[0].idx > 0 && op->inputs[0].idx != out.idx)
+                {
+                    const int t0 = argType[op->inputs[0].idx];
+                    const int t1 = (op->inputs.size() == 2 && op->inputs[1].idx > 0)
+                                   ? argType[op->inputs[1].idx] : -1;
+                    const Layer* l = dynamic_cast<const Layer*>(op.get());
+                    if (isIdentityCast2(l, t0, t1)) {
+                        alias[out.idx] = op->inputs[0];
+                        argType[out.idx] = t0;
+                        drop = true;
+                    }
+                }
+            }
+        }
+
+        if (drop) {
+            changed = true;
+            continue;
+        }
+
+        // Propagate known types forward so later Cast2 ops see their input depth.
+        if (!op->outputs.empty() && !op->inputs.empty() && !op->subgraphs()) {
+            bool allKnown = true;
+            vector<MatType> inTypes(op->inputs.size(), -1);
+            for (size_t k = 0; k < op->inputs.size(); k++) {
+                const Arg a = op->inputs[k];
+                if (a.empty())
+                    continue;
+                if ((size_t)a.idx >= nargs || argType[a.idx] < 0) {
+                    allKnown = false;
+                    break;
+                }
+                inTypes[k] = argType[a.idx];
+            }
+            if (allKnown) {
+                vector<MatType> outTypes, internals;
+                try {
+                    op->getTypes(inTypes, (int)op->outputs.size(), 0, outTypes, internals);
+                    for (size_t k = 0; k < op->outputs.size() && k < outTypes.size(); k++) {
+                        const Arg out = op->outputs[k];
+                        if (out.idx > 0 && (size_t)out.idx < nargs && outTypes[k] >= 0)
+                            argType[out.idx] = outTypes[k];
+                    }
+                } catch (...) {
+                    // Leave unknown on layers that require runtime shape context in getTypes().
+                }
+            }
+        }
+
+        newprog.push_back(op);
+    }
+
+    if (changed)
+        graph->setProg(newprog);
+}
+
 void Net::Impl::fuseChains()
 {
     if (!mainGraph)
@@ -504,6 +641,13 @@ void Net::Impl::fuseChains()
     // First: it deletes a layer, and if the chain pass absorbed the BatchNorm backwards into
     // the preceding conv it would find nothing left.
     fuseBN();
+
+    {
+        std::set<int> protectedArgs;
+        for (const Ptr<Graph>& g : allgraphs)
+            collectProtectedArgs(g, protectedArgs, false);
+        eliminateIdentityOpsInGraph(*this, mainGraph, protectedArgs);
+    }
 
     // Order is load-bearing: each pass matches shapes the one before it leaves.
     // RMSNorm first: the chain pass below would otherwise absorb either of its

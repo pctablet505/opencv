@@ -85,7 +85,8 @@ namespace cv { namespace dnn { namespace cuda4dnn {
             TANH,
             SIGMOID,
             SWISH,
-            MISH
+            MISH,
+            HARDSWISH
         };
 
         ActivationType activation_type;
@@ -485,6 +486,9 @@ namespace cv { namespace dnn { namespace cuda4dnn {
                         case ConvolutionConfiguration::ActivationType::MISH:
                             kernels::biasN_eltwise_sum_2_mish_inplace<T>(stream, output, inner_size, biasTensor, eltwise);
                             break;
+                        case ConvolutionConfiguration::ActivationType::HARDSWISH:
+                            kernels::biasN_eltwise_sum_2_hardswish_inplace<T>(stream, output, inner_size, biasTensor, eltwise);
+                            break;
                         }
                     }
                     else if (fusion_mode == ConvolutionConfiguration::FusionMode::ACTIVATION_THEN_ELTWISE_SUM)
@@ -515,6 +519,10 @@ namespace cv { namespace dnn { namespace cuda4dnn {
                             break;
                         case ConvolutionConfiguration::ActivationType::MISH:
                             kernels::biasN_mish_eltwise_sum_2_inplace<T>(stream, output, inner_size, biasTensor, eltwise);
+                            break;
+                        case ConvolutionConfiguration::ActivationType::HARDSWISH:
+                            kernels::biasN_hardswish_inplace<T>(stream, output, inner_size, biasTensor);
+                            kernels::eltwise_sum_2<T>(stream, output, output, eltwise);
                             break;
                         }
                     }
@@ -551,6 +559,9 @@ namespace cv { namespace dnn { namespace cuda4dnn {
                             break;
                         case ConvolutionConfiguration::ActivationType::MISH:
                             kernels::biasN_mish_inplace<T>(stream, output, inner_size, biasTensor);
+                            break;
+                        case ConvolutionConfiguration::ActivationType::HARDSWISH:
+                            kernels::biasN_hardswish_inplace<T>(stream, output, inner_size, biasTensor);
                             break;
                     }
                 }
@@ -598,6 +609,9 @@ namespace cv { namespace dnn { namespace cuda4dnn {
                         case ConvolutionConfiguration::ActivationType::MISH:
                             kernels::eltwise_sum_2_mish<T>(stream, output, output, eltwise);
                             break;
+                        case ConvolutionConfiguration::ActivationType::HARDSWISH:
+                            kernels::eltwise_sum_2_hardswish<T>(stream, output, output, eltwise);
+                            break;
                         }
                     }
                     else if (fusion_mode == ConvolutionConfiguration::FusionMode::ACTIVATION_THEN_ELTWISE_SUM)
@@ -627,6 +641,10 @@ namespace cv { namespace dnn { namespace cuda4dnn {
                             break;
                         case ConvolutionConfiguration::ActivationType::MISH:
                             kernels::mish_eltwise_sum_2_inplace<T>(stream, output, eltwise);
+                            break;
+                        case ConvolutionConfiguration::ActivationType::HARDSWISH:
+                            kernels::hardswish<T>(stream, output, output);
+                            kernels::eltwise_sum_2<T>(stream, output, output, eltwise);
                             break;
                         }
                     }
@@ -661,6 +679,9 @@ namespace cv { namespace dnn { namespace cuda4dnn {
                             break;
                         case ConvolutionConfiguration::ActivationType::MISH:
                             kernels::mish<T>(stream, output, output);
+                            break;
+                        case ConvolutionConfiguration::ActivationType::HARDSWISH:
+                            kernels::hardswish<T>(stream, output, output);
                             break;
                     }
                 }

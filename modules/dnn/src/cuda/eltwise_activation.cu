@@ -61,7 +61,7 @@ void eltwise_op_generic_op(const Stream& stream, Span<T> output, View<T> x, View
 
     if (is_fully_aligned<T>(output, 4) && is_fully_aligned<T>(x, 4) && is_fully_aligned<T>(y, 4)) {
         launch_vectorized_eltwise_op_generic_op<T, EltwiseOp, ActivationOp, 4>(stream, output, x, y, eltwise_params, act_params);
-    } else if (is_fully_aligned<T>(output, 2) && is_fully_aligned<T>(x, 2) && is_fully_aligned<T>(y, 4)) {
+    } else if (is_fully_aligned<T>(output, 2) && is_fully_aligned<T>(x, 2) && is_fully_aligned<T>(y, 2)) {
         launch_vectorized_eltwise_op_generic_op<T, EltwiseOp, ActivationOp, 2>(stream, output, x, y, eltwise_params, act_params);
     } else {
         launch_vectorized_eltwise_op_generic_op<T, EltwiseOp, ActivationOp, 1>(stream, output, x, y, eltwise_params, act_params);
@@ -104,6 +104,11 @@ void eltwise_sum_2_power(const Stream& stream, Span<T> output, View<T> x, View<T
     eltwise_op_generic_op<T, SumFunctor<T>, PowerFunctor<T>>(stream, output, x, y, {}, {exp, scale, shift});
 }
 
+template <class T>
+void eltwise_sum_2_hardswish(const Stream& stream, Span<T> output, View<T> x, View<T> y) {
+    eltwise_op_generic_op<T, SumFunctor<T>, HardSwishFunctor<T>>(stream, output, x, y);
+}
+
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 530)
 template void eltwise_sum_2_relu<__half>(const Stream&, Span<__half>, View<__half>, View<__half>, __half);
 template void eltwise_sum_2_clipped_relu<__half>(const Stream&, Span<__half>, View<__half>, View<__half>, __half, __half);
@@ -112,6 +117,7 @@ template void eltwise_sum_2_swish<__half>(const Stream&, Span<__half>, View<__ha
 template void eltwise_sum_2_mish<__half>(const Stream&, Span<__half>, View<__half>, View<__half>);
 template void eltwise_sum_2_sigmoid<__half>(const Stream&, Span<__half>, View<__half>, View<__half>);
 template void eltwise_sum_2_power<__half>(const Stream&, Span<__half>, View<__half>, View<__half>, __half, __half, __half);
+template void eltwise_sum_2_hardswish<__half>(const Stream&, Span<__half>, View<__half>, View<__half>);
 #endif
 
 template void eltwise_sum_2_relu<float>(const Stream&, Span<float>, View<float>, View<float>, float);
@@ -121,5 +127,6 @@ template void eltwise_sum_2_swish<float>(const Stream&, Span<float>, View<float>
 template void eltwise_sum_2_mish<float>(const Stream&, Span<float>, View<float>, View<float>);
 template void eltwise_sum_2_sigmoid<float>(const Stream&, Span<float>, View<float>, View<float>);
 template void eltwise_sum_2_power<float>(const Stream&, Span<float>, View<float>, View<float>, float, float, float);
+template void eltwise_sum_2_hardswish<float>(const Stream&, Span<float>, View<float>, View<float>);
 
 }}}} /* namespace cv::dnn::cuda4dnn::kernels */

@@ -1245,7 +1245,7 @@ public:
     static bool cudaPostActivation(ActivationFunc fn)
     {
         return fn != nullptr &&
-               (fn == getActivationFunc(ACTIV_HARDSWISH) || fn == getActivationFunc(ACTIV_HARDSIGMOID) ||
+               (fn == getActivationFunc(ACTIV_HARDSIGMOID) ||
                 fn == getActivationFunc(ACTIV_ELU) || fn == getActivationFunc(ACTIV_GELU) ||
                 fn == getActivationFunc(ACTIV_GELU_APPROX));
     }
@@ -1253,14 +1253,15 @@ public:
     Ptr<BackendNode> makeCudaPostActivation(int targetId, const csl::Stream& stream) const
     {
         const ActivationFunc fn = activationFunc;
-        const float p0 = activParams.size() > 0 ? activParams[0] : 0.f;
-        const float p1 = activParams.size() > 1 ? activParams[1] : 0.f;
-        if (fn == getActivationFunc(ACTIV_HARDSWISH))
-            return make_cuda_node<cuda4dnn::HardSwishOp>(targetId, stream);
-        if (fn == getActivationFunc(ACTIV_HARDSIGMOID))
-            return make_cuda_node<cuda4dnn::HardSigmoidOp>(targetId, stream, p0, p1);
-        if (fn == getActivationFunc(ACTIV_ELU))
-            return make_cuda_node<cuda4dnn::ELUOp>(targetId, stream, p0);
+        if (fn == getActivationFunc(ACTIV_HARDSIGMOID)) {
+            const float alpha = activParams.size() > 0 ? activParams[0] : 0.2f;
+            const float beta = activParams.size() > 1 ? activParams[1] : 0.5f;
+            return make_cuda_node<cuda4dnn::HardSigmoidOp>(targetId, stream, alpha, beta);
+        }
+        if (fn == getActivationFunc(ACTIV_ELU)) {
+            const float alpha = activParams.size() > 0 ? activParams[0] : 1.f;
+            return make_cuda_node<cuda4dnn::ELUOp>(targetId, stream, alpha);
+        }
         if (fn == getActivationFunc(ACTIV_GELU))
             return make_cuda_node<cuda4dnn::GeluOp>(targetId, stream);
         CV_Assert(fn == getActivationFunc(ACTIV_GELU_APPROX));
@@ -1278,6 +1279,7 @@ public:
         if (activationFunc != nullptr &&
             activationFunc != getActivationFunc(ACTIV_SIGMOID) && activationFunc != getActivationFunc(ACTIV_SWISH) &&
             activationFunc != getActivationFunc(ACTIV_MISH) && activationFunc != getActivationFunc(ACTIV_TANH) &&
+            activationFunc != getActivationFunc(ACTIV_HARDSWISH) &&
             !cudaPostActivation(activationFunc))
             return false;
         if (fastActivation != FAST_ACTIV_NONE && fastActivation != FAST_ACTIV_RELU &&
@@ -1346,6 +1348,8 @@ public:
             config.activation_type = ConvolutionConfiguration::ActivationType::MISH;
         } else if (activationFunc == getActivationFunc(ACTIV_TANH)) {
             config.activation_type = ConvolutionConfiguration::ActivationType::TANH;
+        } else if (activationFunc == getActivationFunc(ACTIV_HARDSWISH)) {
+            config.activation_type = ConvolutionConfiguration::ActivationType::HARDSWISH;
         } else if (fastActivation == FAST_ACTIV_RELU) {
             config.activation_type = ConvolutionConfiguration::ActivationType::RELU;
         } else if (fastActivation == FAST_ACTIV_LEAKY_RELU) {
