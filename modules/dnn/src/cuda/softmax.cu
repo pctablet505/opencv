@@ -606,4 +606,173 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace kernels {
 #endif
     template void softmax(const Stream&, Span<float>, View<float>, int, int, int, bool);
 
+    namespace detail {
+
+        template <typename T, typename acc_t, int log2_elements>
+        __global__ void softmax_bias_warp_forward(
+            T* dst, const T* src, const T* __restrict__ bias,
+            int H, int q_start, int qlen, int S_kv, int batch_size,
+            std::int64_t sb, std::int64_t sh, std::int64_t sq, std::int64_t sk)
+        {
+            constexpr int next_power_of_two = 1 << log2_elements;
+            constexpr int WARP_SIZE = (next_power_of_two < GPU_WARP_SIZE) ? next_power_of_two : GPU_WARP_SIZE;
+            constexpr int WARP_ITERATIONS = next_power_of_two / WARP_SIZE;
+            constexpr int WARP_BATCH = (next_power_of_two <= 128) ? 2 : 1;
+
+            const int first_batch = (blockDim.y * blockIdx.x + threadIdx.y) * WARP_BATCH;
+            int local_batches = batch_size - first_batch;
+            if (local_batches > WARP_BATCH)
+                local_batches = WARP_BATCH;
+
+            const int local_idx = threadIdx.x;
+            src += static_cast<std::int64_t>(first_batch) * S_kv + local_idx;
+            dst += static_cast<std::int64_t>(first_batch) * S_kv + local_idx;
+
+            acc_t elements[WARP_BATCH][WARP_ITERATIONS];
+#pragma unroll
+            for (int i = 0; i < WARP_BATCH; ++i) {
+                if (i < local_batches) {
+                    const int row = first_batch + i;
+                    const int q_local = row % qlen;
+                    const int bh = row / qlen;
+                    const int h = bh % H;
+                    const int b = bh / H;
+                    const T* bias_row = bias + b * sb + h * sh + (q_start + q_local) * sq;
+#pragma unroll
+                    for (int it = 0; it < WARP_ITERATIONS; ++it) {
+                        const int element_index = local_idx + it * WARP_SIZE;
+                        if (element_index < S_kv) {
+                            elements[i][it] = static_cast<acc_t>(src[i * S_kv + it * WARP_SIZE])
+                                            + static_cast<acc_t>(bias_row[element_index * sk]);
+                        } else {
+                            elements[i][it] = static_cast<acc_t>(-INFINITY);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int it = 0; it < WARP_ITERATIONS; ++it)
+                        elements[i][it] = static_cast<acc_t>(-INFINITY);
+                }
+            }
+
+            acc_t max_value[WARP_BATCH];
+#pragma unroll
+            for (int i = 0; i < WARP_BATCH; ++i) {
+                max_value[i] = elements[i][0];
+#pragma unroll
+                for (int it = 1; it < WARP_ITERATIONS; ++it)
+                    max_value[i] = (max_value[i] > elements[i][it]) ? max_value[i] : elements[i][it];
+            }
+            warp_reduce<acc_t, WARP_BATCH, WARP_SIZE, Max>(max_value);
+
+            acc_t sum[WARP_BATCH]{0.0f};
+#pragma unroll
+            for (int i = 0; i < WARP_BATCH; ++i) {
+#pragma unroll
+                for (int it = 0; it < WARP_ITERATIONS; ++it) {
+                    elements[i][it] = std::exp((float)(elements[i][it] - max_value[i]));
+                    sum[i] += elements[i][it];
+                }
+            }
+            warp_reduce<acc_t, WARP_BATCH, WARP_SIZE, Add>(sum);
+
+#pragma unroll
+            for (int i = 0; i < WARP_BATCH; ++i) {
+                if (i >= local_batches)
+                    break;
+                const acc_t inv_sum = static_cast<acc_t>(1.0f) / sum[i];
+#pragma unroll
+                for (int it = 0; it < WARP_ITERATIONS; ++it) {
+                    const int element_index = local_idx + it * WARP_SIZE;
+                    if (element_index < S_kv)
+                        dst[i * S_kv + it * WARP_SIZE] = static_cast<T>(elements[i][it] * inv_sum);
+                    else
+                        break;
+                }
+            }
+        }
+
+        template <typename T>
+        __global__ void add_bias_4d_kernel(
+            T* dst, const T* src, const T* __restrict__ bias,
+            int H, int q_start, int qlen, int S_kv, std::int64_t total,
+            std::int64_t sb, std::int64_t sh, std::int64_t sq, std::int64_t sk)
+        {
+            for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+                 idx < total;
+                 idx += static_cast<std::int64_t>(gridDim.x) * blockDim.x)
+            {
+                const int k = static_cast<int>(idx % S_kv);
+                const std::int64_t row = idx / S_kv;
+                const int q_local = static_cast<int>(row % qlen);
+                const std::int64_t bh = row / qlen;
+                const int h = static_cast<int>(bh % H);
+                const int b = static_cast<int>(bh / H);
+                const std::int64_t bidx = b * sb + h * sh + (q_start + q_local) * sq + k * sk;
+                dst[idx] = static_cast<T>(static_cast<float>(src[idx]) + static_cast<float>(bias[bidx]));
+            }
+        }
+
+    } /* namespace detail */
+
+    template <class T>
+    void softmax_with_bias(const Stream& stream,
+        Span<T> output, View<T> input, View<T> bias,
+        int B, int H, int q_start, int qlen, int S_kv,
+        std::int64_t sb, std::int64_t sh, std::int64_t sq, std::int64_t sk)
+    {
+        using acc_t = typename detail::softmax_accum<T>::type;
+        const int batch_count = B * H * qlen;
+        if (batch_count <= 0 || S_kv <= 0)
+            return;
+
+        T* dst = output.data().get();
+        const T* src = input.data().get();
+        const T* bp = bias.data().get();
+
+        if (S_kv <= 1024 && S_kv * static_cast<int>(sizeof(T)) <= 4096) {
+            const int log2_elements = log2_ceil(S_kv);
+            const int next_power_of_two = 1 << log2_elements;
+            const int warp_size = (next_power_of_two < GPU_WARP_SIZE) ? next_power_of_two : GPU_WARP_SIZE;
+            const int threads_per_block = 128;
+            const int batches_per_warp = (next_power_of_two <= 128) ? 2 : 1;
+            const int warps_per_block = threads_per_block / warp_size;
+            const int batches_per_block = warps_per_block * batches_per_warp;
+            const int blocks = (batch_count + batches_per_block - 1) / batches_per_block;
+            const dim3 threads(warp_size, warps_per_block, 1);
+
+            switch (log2_elements) {
+#define CASE_BIAS_LOG2(L) \
+    case L: detail::softmax_bias_warp_forward<T, acc_t, L><<<blocks, threads, 0, stream.get()>>>( \
+        dst, src, bp, H, q_start, qlen, S_kv, batch_count, sb, sh, sq, sk); break
+                CASE_BIAS_LOG2(0);
+                CASE_BIAS_LOG2(1);
+                CASE_BIAS_LOG2(2);
+                CASE_BIAS_LOG2(3);
+                CASE_BIAS_LOG2(4);
+                CASE_BIAS_LOG2(5);
+                CASE_BIAS_LOG2(6);
+                CASE_BIAS_LOG2(7);
+                CASE_BIAS_LOG2(8);
+                CASE_BIAS_LOG2(9);
+                CASE_BIAS_LOG2(10);
+#undef CASE_BIAS_LOG2
+            }
+            return;
+        }
+
+        const std::int64_t total = static_cast<std::int64_t>(batch_count) * S_kv;
+        constexpr int BLOCK = 256;
+        const int blocks = static_cast<int>(std::min<std::int64_t>((total + BLOCK - 1) / BLOCK, 65535LL));
+        detail::add_bias_4d_kernel<T><<<blocks, BLOCK, 0, stream.get()>>>(
+            dst, src, bp, H, q_start, qlen, S_kv, total, sb, sh, sq, sk);
+        View<T> dst_view(output.data(), output.size());
+        softmax<T>(stream, output, dst_view, S_kv, batch_count, 1, false);
+    }
+
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 530)
+    template void softmax_with_bias<__half>(const Stream&, Span<__half>, View<__half>, View<__half>, int, int, int, int, int, std::int64_t, std::int64_t, std::int64_t, std::int64_t);
+#endif
+    template void softmax_with_bias<float>(const Stream&, Span<float>, View<float>, View<float>, int, int, int, int, int, std::int64_t, std::int64_t, std::int64_t, std::int64_t);
+
 }}}} /* namespace cv::dnn::cuda4dnn::kernels */

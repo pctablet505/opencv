@@ -37,6 +37,9 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
         std::array<int64_t, 4> v_stride = {0, 0, 0, 1}; // for [B, H, S_kv, D_v]
         std::array<int64_t, 4> o_stride = {0, 0, 0, 1}; // for [B, H, S_q, D_v]
         float scale = 1.0f;
+        bool has_bias = false;
+        std::array<int64_t, 4> bias_dim = {1, 1, 1, 1};
+        std::array<int64_t, 4> bias_stride = {1, 1, 1, 1};
     };
 
     /** RAII wrapper for a cuDNN Graph-API backend descriptor */
@@ -499,12 +502,14 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
             try {
                 scaleVal = p.scale;
                 hasScale = (p.scale != 1.0f);
+                hasBias = p.has_bias;
 
                 constexpr int64_t kUidQ = 1;
                 constexpr int64_t kUidK = 2;
                 constexpr int64_t kUidV = 3;
                 constexpr int64_t kUidO = 4;
                 constexpr int64_t kUidScale = 5;
+                constexpr int64_t kUidBias = 6;
 
                 int64_t nextVirtualUid = 100;
                 descs.reserve(64);
@@ -562,6 +567,23 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                     curScore = scaledRaw;
                 }
 
+                // 2b. Optional additive attention bias/mask: curScore + bias -> biasedOut
+                if (hasBias) {
+                    int64_t biasAlign = 16;
+                    const int64_t elemBytes = static_cast<int64_t>(sizeof(T));
+                    for (int d = 0; d < 3; ++d) {
+                        if (p.bias_dim[d] > 1 && ((p.bias_stride[d] * elemBytes) % 16) != 0)
+                            biasAlign = elemBytes;
+                    }
+                    cudnnBackendDescriptor_t biasRaw = addTensor(
+                        kUidBias, ioType, p.bias_dim, p.bias_stride, biasAlign, false, false);
+                    cudnnBackendDescriptor_t biasedRaw = addTensor(
+                        nextVirtualUid++, CUDNN_DATA_FLOAT, scoreDim, scoreStride, 16, true, false);
+                    ops.push_back(sdpa_detail::addPointwiseOp(
+                        descs, CUDNN_POINTWISE_ADD, curScore, biasRaw, biasedRaw));
+                    curScore = biasedRaw;
+                }
+
                 // 3. Composite softmax (required by cuDNN 9+ FMHA pattern matcher):
                 //    Max -> Sub -> Exp -> Sum -> (Log + Add -> virtual Stats) + Div -> P (HALF)
                 cudnnBackendDescriptor_t maxRaw = addTensor(
@@ -615,11 +637,12 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                      DevicePtr<const T> K,
                      DevicePtr<const T> V,
                      DevicePtr<T> O,
-                     void* workspace) {
+                     void* workspace,
+                     DevicePtr<const T> bias = DevicePtr<const T>(nullptr)) {
             CV_Assert(executionPlan);
 
-            void* ptrs[5];
-            int64_t uids[5];
+            void* ptrs[6];
+            int64_t uids[6];
             int64_t n = 0;
             ptrs[n] = const_cast<T*>(Q.get()); uids[n] = 1; ++n;
             ptrs[n] = const_cast<T*>(K.get()); uids[n] = 2; ++n;
@@ -627,6 +650,10 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
             ptrs[n] = O.get();                 uids[n] = 4; ++n;
             if (hasScale) {
                 ptrs[n] = &scaleVal;           uids[n] = 5; ++n;
+            }
+            if (hasBias) {
+                CV_Assert(bias.get() != nullptr);
+                ptrs[n] = const_cast<T*>(bias.get()); uids[n] = 6; ++n;
             }
 
             cudnnBackendDescriptor_t pack = variantPackCache.get(n, ptrs, uids, workspace);
@@ -642,14 +669,16 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
             descs.clear();
             workspace_size = 0;
             hasScale = false;
+            hasBias = false;
         }
 
         std::vector<BackendDescriptor> descs;
         BackendDescriptor opGraph, engineConfig, executionPlan;
-        VariantPackCache<5> variantPackCache;
+        VariantPackCache<6> variantPackCache;
         int64_t workspace_size = 0;
         float scaleVal = 1.0f;
         bool hasScale = false;
+        bool hasBias = false;
     };
 
 #endif /* HAVE_CUDNNJIT || (HAVE_CUDNN && CUDNN_VERSION >= 90000) */

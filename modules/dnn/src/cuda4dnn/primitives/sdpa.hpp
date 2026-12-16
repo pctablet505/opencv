@@ -41,14 +41,17 @@ namespace cv { namespace dnn { namespace cuda4dnn {
         std::size_t head_dim_qk = 0;
         std::size_t head_dim_v = 0;
         float scale = 1.0f;
+        bool k_transposed = true;   // true: K is [B,H,D,Skv]; false: K is [B,H,Skv,D]
+        int output_layout = 0;      // 0: [B,Sq,H*Dv], 1: [B,H,Sq,Dv], 2: [B,Sq,H,Dv], 3: [Sq,B,H,Dv]
+        bool has_bias = false;
+        std::array<std::size_t, 4> bias_dims = {1, 1, 1, 1};
     };
 
-    /** CUDA Scaled-Dot-Product Attention on pre-projected Q [B,H,Sq,D], K^T [B,H,D,Skv], V [B,H,Skv,Dv]
-     *  producing Y [B, Sq, H*Dv].
+    /** CUDA Scaled-Dot-Product Attention on pre-projected Q, K (or K^T), V and optional additive bias.
      *
-     *  FP16 uses cuDNN 9+ Graph-API FlashAttention (O(S) memory, direct BSHD output);
-     *  FP32 (and FP16 shapes declined by cuDNN) uses Q-tiled cuBLAS + kernels::softmax into a [B,H,Sq,Dv]
-     *  context buffer, then one kernels::permute to Y.
+     *  FP16 uses cuDNN 9+ Graph-API FlashAttention (O(S) memory, direct output layout, optional bias);
+     *  FP32 (and FP16 shapes declined by cuDNN) uses Q-tiled cuBLAS + fused bias/softmax, writing
+     *  directly into Y with zero transpose when layout/batch allows.
      */
     template <class T>
     class SDPAOp final : public CUDABackendNode {
@@ -72,6 +75,17 @@ namespace cv { namespace dnn { namespace cuda4dnn {
             const std::size_t D = cfg.head_dim_qk;
             const std::size_t D_v = cfg.head_dim_v;
 
+            if (cfg.has_bias) {
+                std::int64_t running = 1;
+                for (int d = 3; d >= 0; --d) {
+                    bias_step[d] = (cfg.bias_dims[d] == 1) ? 0 : running;
+                    running *= static_cast<std::int64_t>(cfg.bias_dims[d]);
+                }
+            }
+
+            direct_output = (cfg.output_layout == 1) || (cfg.output_layout == 3) ||
+                            ((cfg.output_layout == 0 || cfg.output_layout == 2) && B == 1);
+
 #ifdef OPENCV_DNN_CUDA_HAVE_CUDNN_GRAPH
             if (std::is_same<T, half>::value && cudnnHandle) {
                 csl::cudnn::SDPAGraphParams sp;
@@ -85,8 +99,24 @@ namespace cv { namespace dnn { namespace cuda4dnn {
                 sp.k_stride = { static_cast<int64_t>(H * S_kv * D),   static_cast<int64_t>(S_kv * D),   static_cast<int64_t>(D),   1 };
                 sp.v_stride = { static_cast<int64_t>(H * S_kv * D_v), static_cast<int64_t>(S_kv * D_v), static_cast<int64_t>(D_v), 1 };
                 const int64_t hd_v = static_cast<int64_t>(H * D_v);
-                sp.o_stride = { static_cast<int64_t>(S_q) * hd_v, static_cast<int64_t>(D_v), hd_v, 1 };
+                if (cfg.output_layout == 1) {
+                    sp.o_stride = { static_cast<int64_t>(H * S_q * D_v), static_cast<int64_t>(S_q * D_v), static_cast<int64_t>(D_v), 1 };
+                } else if (cfg.output_layout == 3) {
+                    sp.o_stride = { hd_v, static_cast<int64_t>(D_v), static_cast<int64_t>(B) * hd_v, 1 };
+                } else {
+                    sp.o_stride = { static_cast<int64_t>(S_q) * hd_v, static_cast<int64_t>(D_v), hd_v, 1 };
+                }
                 sp.scale = cfg.scale;
+                if (cfg.has_bias) {
+                    sp.has_bias = true;
+                    for (int d = 0; d < 4; ++d)
+                        sp.bias_dim[d] = static_cast<int64_t>(cfg.bias_dims[d]);
+                    int64_t run = 1;
+                    for (int d = 3; d >= 0; --d) {
+                        sp.bias_stride[d] = run;
+                        run *= sp.bias_dim[d];
+                    }
+                }
                 if (sdpaGraph.tryBuild(cudnnHandle, sp))
                     use_cudnn_sdpa = true;
             }
@@ -95,7 +125,8 @@ namespace cv { namespace dnn { namespace cuda4dnn {
             csl::WorkspaceBuilder builder;
 #ifdef OPENCV_DNN_CUDA_HAVE_CUDNN_GRAPH
             if (use_cudnn_sdpa) {
-                builder.require<T>(B * H * S_kv * D); // K permuted from K^T [B,H,D,Skv] -> [B,H,Skv,D]
+                if (cfg.k_transposed)
+                    builder.require<T>(B * H * S_kv * D); // K permuted from K^T [B,H,D,Skv] -> [B,H,Skv,D]
                 if (sdpaGraph.get_workspace_size() > 0)
                     builder.require(sdpaGraph.get_workspace_size());
             } else
@@ -111,7 +142,8 @@ namespace cv { namespace dnn { namespace cuda4dnn {
                 CV_Assert(S_kv <= static_cast<std::size_t>(std::numeric_limits<int>::max()));
                 CV_Assert(B * H * q_tile <= static_cast<std::size_t>(std::numeric_limits<int>::max()));
                 builder.require<T>(B * H * q_tile * S_kv); // scores_tile
-                builder.require<T>(B * H * S_q * D_v);     // context [B,H,Sq,Dv]
+                if (!direct_output)
+                    builder.require<T>(B * H * S_q * D_v); // context [B,H,Sq,Dv]
             }
             scratch_mem_in_bytes = builder.required_workspace_size();
         }
@@ -121,7 +153,7 @@ namespace cv { namespace dnn { namespace cuda4dnn {
             const std::vector<UMat>& outputs,
             csl::Workspace& workspace) override
         {
-            CV_Assert(inputs.size() == 3);
+            CV_Assert(inputs.size() == (config.has_bias ? 4u : 3u));
             CV_Assert(outputs.size() == 1);
 
             const std::size_t B = config.batch_size;
@@ -136,42 +168,59 @@ namespace cv { namespace dnn { namespace cuda4dnn {
             CV_Assert(S_kv > 0 && D > 0);
 
             auto Q = csl::viewOf<T>(inputs[0]);
-            auto KT = csl::viewOf<T>(inputs[1]);
+            auto K_in = csl::viewOf<T>(inputs[1]);
             auto V = csl::viewOf<T>(inputs[2]);
             auto Y = csl::spanOf<T>(outputs[0]);
+            csl::DevicePtr<const T> bias_ptr(nullptr);
+            csl::View<T> bias_view;
+            if (config.has_bias) {
+                auto Bv = csl::viewOf<T>(inputs[3]);
+                bias_ptr = Bv.get();
+                bias_view = csl::View<T>(Bv);
+            }
 
             csl::WorkspaceAllocator allocator(workspace);
 
 #ifdef OPENCV_DNN_CUDA_HAVE_CUDNN_GRAPH
             if (use_cudnn_sdpa) {
-                const std::array<std::size_t, 4> k_shape = { B, H, S_kv, D };
-                auto K_buf = allocator.get_tensor_span<T>(k_shape.begin(), k_shape.end());
-                kernels::permute<T>(stream, K_buf, KT, { 0, 1, 3, 2 });
+                csl::DevicePtr<const T> k_ptr = K_in.get();
+                if (config.k_transposed) {
+                    const std::array<std::size_t, 4> k_shape = { B, H, S_kv, D };
+                    auto K_buf = allocator.get_tensor_span<T>(k_shape.begin(), k_shape.end());
+                    kernels::permute<T>(stream, K_buf, K_in, { 0, 1, 3, 2 });
+                    k_ptr = csl::DevicePtr<const T>(K_buf.get().get());
+                }
 
                 void* sdpa_ws = nullptr;
                 if (sdpaGraph.get_workspace_size() > 0)
                     sdpa_ws = allocator.get_instance(sdpaGraph.get_workspace_size()).get().get();
 
-                csl::DevicePtr<const T> k_ptr(K_buf.get().get());
-                sdpaGraph.execute(cudnnHandle, Q.get(), k_ptr, V.get(), Y.get(), sdpa_ws);
+                sdpaGraph.execute(cudnnHandle, Q.get(), k_ptr, V.get(), Y.get(), sdpa_ws, bias_ptr);
                 return;
             }
 #endif
 
             auto scores_tile = allocator.get_span<T>(B * H * q_tile * S_kv);
-            const std::array<std::size_t, 4> ctx_shape = { B, H, S_q, D_v };
-            auto context = allocator.get_tensor_span<T>(ctx_shape.begin(), ctx_shape.end());
+            csl::TensorSpan<T> context;
+            if (!direct_output) {
+                const std::array<std::size_t, 4> ctx_shape = { B, H, S_q, D_v };
+                context = allocator.get_tensor_span<T>(ctx_shape.begin(), ctx_shape.end());
+            }
+
+            const std::size_t bmm2_ldc = (config.output_layout == 1 || !direct_output) ? D_v : (B * H * D_v);
+            const std::size_t bmm2_strideC = (config.output_layout == 1 || !direct_output) ? (S_q * D_v) : D_v;
+            const std::size_t bmm2_qstep = (config.output_layout == 1 || !direct_output) ? D_v : (B * H * D_v);
 
             for (std::size_t q_start = 0; q_start < S_q; q_start += q_tile) {
                 const std::size_t qlen = std::min(q_tile, S_q - q_start);
 
-                // Q_tile [B*H, qlen, D] @ KT [B*H, D, S_kv] * scale -> scores_tile [B*H, qlen, S_kv]
+                // Q_tile [B*H, qlen, D] @ K^T [B*H, D, S_kv] * scale -> scores_tile [B*H, qlen, S_kv]
                 csl::cublas::gemmStridedBatched<T>(
                     cublasHandle,
-                    false, false,
+                    !config.k_transposed, false,
                     S_kv, qlen, D,
                     static_cast<T>(config.scale),
-                    KT.get(), S_kv, D * S_kv,
+                    K_in.get(), config.k_transposed ? S_kv : D, D * S_kv,
                     Q.get() + q_start * D, D, S_q * D,
                     static_cast<T>(0.0),
                     scores_tile.data(), S_kv, qlen * S_kv,
@@ -180,11 +229,20 @@ namespace cv { namespace dnn { namespace cuda4dnn {
                 const std::size_t tile_scores_elems = B * H * qlen * S_kv;
                 csl::Span<T> scores_span(scores_tile.data(), tile_scores_elems);
                 csl::View<T> scores_view(scores_tile.data(), tile_scores_elems);
-                kernels::softmax<T>(
-                    stream, scores_span, scores_view,
-                    static_cast<int>(S_kv), static_cast<int>(B * H * qlen), 1, false);
+                if (config.has_bias) {
+                    kernels::softmax_with_bias<T>(
+                        stream, scores_span, scores_view, bias_view,
+                        static_cast<int>(B), static_cast<int>(H),
+                        static_cast<int>(q_start), static_cast<int>(qlen), static_cast<int>(S_kv),
+                        bias_step[0], bias_step[1], bias_step[2], bias_step[3]);
+                } else {
+                    kernels::softmax<T>(
+                        stream, scores_span, scores_view,
+                        static_cast<int>(S_kv), static_cast<int>(B * H * qlen), 1, false);
+                }
 
-                // scores_tile [B*H, qlen, S_kv] @ V [B*H, S_kv, D_v] -> context[:, :, q_start:q_start+qlen, :]
+                // scores_tile [B*H, qlen, S_kv] @ V [B*H, S_kv, D_v] -> Y (direct) or context
+                auto c_base = direct_output ? Y.get() : context.get();
                 csl::cublas::gemmStridedBatched<T>(
                     cublasHandle,
                     false, false,
@@ -193,15 +251,17 @@ namespace cv { namespace dnn { namespace cuda4dnn {
                     V.get(), D_v, S_kv * D_v,
                     scores_tile.data(), S_kv, qlen * S_kv,
                     static_cast<T>(0.0),
-                    context.get() + q_start * D_v, D_v, S_q * D_v,
+                    c_base + q_start * bmm2_qstep, bmm2_ldc, bmm2_strideC,
                     B * H);
             }
 
-            // context [B, H, S_q, D_v] -> Y [B, S_q, H, D_v]
-            auto out4 = csl::TensorSpan<T>(Y);
-            while (out4.rank() < 4) out4.unsqueeze();
-            out4.reshape(B, S_q, H, D_v);
-            kernels::permute<T>(stream, out4, csl::TensorView<T>(context), { 0, 2, 1, 3 });
+            if (!direct_output) {
+                // context [B, H, S_q, D_v] -> Y [B, S_q, H, D_v]
+                auto out4 = csl::TensorSpan<T>(Y);
+                while (out4.rank() < 4) out4.unsqueeze();
+                out4.reshape(B, S_q, H, D_v);
+                kernels::permute<T>(stream, out4, csl::TensorView<T>(context), { 0, 2, 1, 3 });
+            }
         }
 
         std::size_t get_workspace_memory_in_bytes() const noexcept override { return scratch_mem_in_bytes; }
@@ -215,6 +275,8 @@ namespace cv { namespace dnn { namespace cuda4dnn {
         bool use_cudnn_sdpa = false;
 #endif
         SDPAConfiguration config;
+        std::array<std::int64_t, 4> bias_step = {0, 0, 0, 0};
+        bool direct_output = false;
         std::size_t q_tile = 256;
         std::size_t scratch_mem_in_bytes = 0;
     };

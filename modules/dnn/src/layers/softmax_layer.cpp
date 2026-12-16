@@ -389,6 +389,15 @@ public:
     bool coerced2d;  // ONNX Softmax/LogSoftmax before opset 13 reduce the flattened tail
 };
 
+bool getLastAxisSoftmaxInfo(const Layer* layer, float& scaleOut)
+{
+    const SoftMaxLayerImpl* sm = dynamic_cast<const SoftMaxLayerImpl*>(layer);
+    if (!sm || sm->logSoftMax || sm->coerced2d || (sm->axisRaw != -1 && sm->axisRaw != 3))
+        return false;
+    scaleOut = sm->scale;
+    return true;
+}
+
 Ptr<SoftmaxLayer> SoftmaxLayer::create(const LayerParams& params)
 {
     return Ptr<SoftmaxLayer>(new SoftMaxLayerImpl(params));

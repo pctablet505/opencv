@@ -331,7 +331,10 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                    stride_b = static_cast<long long int>(strideB),
                    stride_c = static_cast<long long int>(strideC);
 
-        CV_Assert(stride_c >= irows_c * icols_c); // output matrices must not overlap
+        // Non-overlapping outputs: contiguous batches or column-interleaved batches (stride_c >= rows && ldc >= batch * stride_c).
+        CV_Assert(batch_count <= 1 ||
+                  stride_c >= static_cast<long long int>(irows_c) * icols_c ||
+                  (stride_c >= irows_c && static_cast<long long int>(ildc) >= static_cast<long long int>(batch_count) * stride_c));
 
 #if CUDART_VERSION >= 11000
         /* CUBLAS_COMPUTE_32F takes float scale factors */
@@ -388,7 +391,10 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                    stride_b = static_cast<long long int>(strideB),
                    stride_c = static_cast<long long int>(strideC);
 
-        CV_Assert(stride_c >= irows_c * icols_c); // output matrices must not overlap
+        // Non-overlapping outputs: contiguous batches or column-interleaved batches (stride_c >= rows && ldc >= batch * stride_c).
+        CV_Assert(batch_count <= 1 ||
+                  stride_c >= static_cast<long long int>(irows_c) * icols_c ||
+                  (stride_c >= irows_c && static_cast<long long int>(ildc) >= static_cast<long long int>(batch_count) * stride_c));
 
         CUDA4DNN_CHECK_CUBLAS(
             cublasSgemmStridedBatched(

@@ -895,9 +895,44 @@ class MatMulLayerImpl CV_FINAL : public MatMulLayer {
 
     const uchar* last_packed_input_B_data = nullptr;
 
+public:
+    bool isSimpleTwoInputMatMul(bool& transA, bool& transB, float& alphaOut) const
+    {
+        if (inputs.size() != 2 || outputs.size() != 1 || !blobs.empty())
+            return false;
+        float postScale = 1.f;
+        if (fusion.expr) {
+            const AdjacencyGraph& g = *fusion.expr;
+            const auto& nd = g.nodes();
+            if (!g.tensorArgs.empty() || g.kernel.fn || nd.size() != 3 || nd[0].op != FusionEltwiseOp::INPUT)
+                return false;
+            const int outIdx = g.outputNode();
+            if (outIdx < 0 || outIdx >= (int)nd.size() || nd[outIdx].op != FusionEltwiseOp::MUL ||
+                nd[outIdx].inputs.size() != 2)
+                return false;
+            int a0 = nd[outIdx].inputs[0], a1 = nd[outIdx].inputs[1];
+            if (a0 == 0 && nd[a1].op == FusionEltwiseOp::CONST)
+                postScale = nd[a1].scalar;
+            else if (a1 == 0 && nd[a0].op == FusionEltwiseOp::CONST)
+                postScale = nd[a0].scalar;
+            else
+                return false;
+        }
+        transA = trans_a;
+        transB = trans_b;
+        alphaOut = alpha * postScale;
+        return true;
+    }
+
     FastGemmOpt opt;
     MatMulHelper helper;
 };
+
+bool getSimpleMatMulInfo(const Layer* layer, bool& transA, bool& transB, float& alphaOut)
+{
+    const MatMulLayerImpl* mm = dynamic_cast<const MatMulLayerImpl*>(layer);
+    return mm && mm->isSimpleTwoInputMatMul(transA, transB, alphaOut);
+}
 
 Ptr<MatMulLayer> MatMulLayer::create(const LayerParams& params)
 {
