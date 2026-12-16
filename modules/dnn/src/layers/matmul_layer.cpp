@@ -246,28 +246,7 @@ class MatMulLayerImpl CV_FINAL : public MatMulLayer {
         }
 
         if (!IS_DNN_CUDA_TARGET(preferableTarget) && B_mat && helper.N > 0 && helper.K > 0 && B_mat->data != last_packed_input_B_data) {
-            packed_input_B.clear();
-            packed_input_B.shrink_to_fit();
-            thin_packed_B.clear();
-            engine_B.release();
-
-            if (!blobs.empty() && B_mat->type() == CV_32F && B_mat->isContinuous() && gemmEngineEnabled()) {
-                // One engine pack per stored B slice; rows of B are its last dim.
-                const int ldb = B_mat->size[B_mat->dims - 1];
-                engine_B.pack(B_mat->ptr<const float>(), (size_t)ldb * sizeof(float), helper.N, helper.K, trans_b,
-                              (int)helper.B_batch, (size_t)helper.N * helper.K);
-            } else if (helper.batch == 1 && B_mat->type() == CV_32F &&
-                fastGemmThinEligible(helper.M, helper.N, helper.K)) {
-                thin_packed_B.resize(fastGemmThinPackBSize(helper.N, helper.K));
-                fastGemmThinPackB(helper.N, helper.K,
-                                  B_mat->ptr<const float>(),
-                                  (size_t)helper.ldb0, (size_t)helper.ldb1,
-                                  thin_packed_B.data());
-            } else {
-                fastGemmPackB(*B_mat, packed_input_B, trans_b, opt);
-                helper.updatePackedBOffsets(packed_input_B.size());
-            }
-            last_packed_input_B_data = B_mat->data;
+            packConstB(*B_mat);
         }
 
         // The broadcast bias is built on first use (forward(), forward_ocl(), initNgraph(), initCUDA()),
@@ -279,6 +258,37 @@ class MatMulLayerImpl CV_FINAL : public MatMulLayer {
         weight_umat.release();
         bias_umat.release();
 #endif
+    }
+
+    void packConstB(const Mat& B_orig)
+    {
+        const Mat* B_mat = &B_orig;
+        Mat promoted_B;
+        if (B_mat->dims == 1) {
+            promoted_B = B_mat->reshape(1, std::vector<int>{B_mat->size[0], 1});
+            B_mat = &promoted_B;
+        }
+        packed_input_B.clear();
+        packed_input_B.shrink_to_fit();
+        thin_packed_B.clear();
+        engine_B.release();
+
+        if (!blobs.empty() && B_mat->type() == CV_32F && B_mat->isContinuous() && gemmEngineEnabled()) {
+            const int ldb = B_mat->size[B_mat->dims - 1];
+            engine_B.pack(B_mat->ptr<const float>(), (size_t)ldb * sizeof(float), helper.N, helper.K, trans_b,
+                          (int)helper.B_batch, (size_t)helper.N * helper.K);
+        } else if (helper.batch == 1 && B_mat->type() == CV_32F &&
+            fastGemmThinEligible(helper.M, helper.N, helper.K)) {
+            thin_packed_B.resize(fastGemmThinPackBSize(helper.N, helper.K));
+            fastGemmThinPackB(helper.N, helper.K,
+                              B_mat->ptr<const float>(),
+                              (size_t)helper.ldb0, (size_t)helper.ldb1,
+                              thin_packed_B.data());
+        } else {
+            fastGemmPackB(*B_mat, packed_input_B, trans_b, opt);
+            helper.updatePackedBOffsets(packed_input_B.size());
+        }
+        last_packed_input_B_data = B_orig.data;
     }
 
     // Constant B on the core GEMM engine: one tall product when B is shared and A, C are contiguous.
@@ -417,6 +427,10 @@ class MatMulLayerImpl CV_FINAL : public MatMulLayer {
             fusion.run(Y);
             return;
         }
+
+        // Constant B packed lazily if finalize() skipped CPU packing for a CUDA target.
+        if (!blobs.empty() && helper.N > 0 && helper.K > 0 && blobs[0].data != last_packed_input_B_data)
+            packConstB(blobs[0]);
 
         // Constant B packed for the core GEMM engine (Arm): Y holds the unscaled bias, gemm_beta scales it.
         if (!blobs.empty() && !engine_B.empty()) {

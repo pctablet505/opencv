@@ -93,7 +93,9 @@ public:
         std::size_t start = 0;
         for (size_t i = 0; i < noutputs; i++) {
             offsets[i][axis_] = start;
-            start += (std::size_t)outputs_arr.shape((int)i)[axis_];
+            const MatShape s = outputs_arr.shape((int)i);
+            if (s.dims > axis_)
+                start += (std::size_t)s[axis_];
         }
 
         if (inputs_arr.depth(0) == CV_Bool)

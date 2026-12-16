@@ -354,6 +354,75 @@ public:
         last_packed_blob_data = nullptr;
     }
 
+    void packConstB(const Mat& A, const Mat& Y)
+    {
+        packed_B.clear();
+        packed_B.shrink_to_fit();
+        thin_packed_B.clear();
+        thin_packed_B.shrink_to_fit();
+
+        engine_B.release();
+        if (blobs[0].type() == CV_32F && gemmEngineEnabled()) {
+            const auto shape_A = shape(A), shape_Y = shape(Y);
+            const int na = shape_A.back(), N = shape_Y.back();
+            const int ma = shape_A.size() >= 2 ? shape_A[shape_A.size() - 2] : 1;
+            const int K = trans_a ? ma : na;
+            engine_B.pack(blobs[0].ptr<const float>(), blobs[0].step[0], N, K, trans_b);
+        }
+
+        bool mlas_packed = !engine_B.empty();
+#ifdef HAVE_MLAS
+        packed_B_mlas.release();
+        packed_B_mlas_M = packed_B_mlas_N = packed_B_mlas_K = 0;
+        if (!mlas_packed && mlasAvailable() && !opt.use_rvv) {
+            const auto shape_A = shape(A);
+            const auto shape_Y = shape(Y);
+            const int na = shape_A[shape_A.size() - 1];
+            const int N  = shape_Y[shape_Y.size() - 1];
+            // rank-1 A / (N,) Y of the MatMul rewrite: M == 1 (see getMemoryShapes())
+            const int ma = shape_A.size() >= 2 ? shape_A[shape_A.size() - 2] : 1;
+            const int M  = shape_Y.size() >= 2 ? shape_Y[shape_Y.size() - 2] : 1;
+            const int K  = trans_a ? ma : na;
+            const Mat& Bmat = blobs[0];
+            const int ldb = Bmat.size[Bmat.dims - 1];
+            const size_t packed_bytes = mlasSgemmPackBSize(trans_a, trans_b, N, K);
+            if (packed_bytes > 0 && packed_bytes <= static_cast<size_t>(INT_MAX)) {
+                packed_B_mlas.create(1, static_cast<int>(packed_bytes), CV_8U);
+                if (mlasSgemmPackB(trans_a, trans_b, N, K,
+                                   Bmat.ptr<const float>(), ldb,
+                                   packed_B_mlas.data)) {
+                    packed_B_mlas_M = M;
+                    packed_B_mlas_N = N;
+                    packed_B_mlas_K = K;
+                    mlas_packed = true;
+                } else {
+                    packed_B_mlas.release();
+                }
+            }
+        }
+#endif
+        if (!mlas_packed) {
+            fastGemmPackB(blobs[0], packed_B, trans_b, opt);
+
+            if (!trans_a && blobs[0].type() == CV_32F && !Y.empty()) {
+                const auto shape_Y = shape(Y);
+                const int N = shape_Y.back();
+                const int K = trans_b ? blobs[0].size[1] : blobs[0].size[0];
+                const int rows_thin = flatten_a ? shape_Y[shape_Y.size() - 2]
+                                                : (int)(Y.total() / (size_t)N);
+                if (fastGemmThinEligible(rows_thin, N, K)) {
+                    thin_packed_B.resize(fastGemmThinPackBSize(N, K));
+                    const size_t ldb_K = trans_b ? 1 : N;
+                    const size_t ldb_N = trans_b ? K : 1;
+                    fastGemmThinPackB(N, K, blobs[0].ptr<const float>(),
+                                      ldb_K, ldb_N, thin_packed_B.data());
+                }
+            }
+        }
+
+        last_packed_blob_data = blobs[0].data;
+    }
+
     virtual void finalize(InputArrayOfArrays inputs_arr, OutputArrayOfArrays outputs_arr) CV_OVERRIDE {
         opt.init();
         std::vector<Mat> inputs;
@@ -365,82 +434,12 @@ public:
 
         LayerGemmOpMode mode = getOpMode(inputs.size(), blobs.size());
 
-        // pack B if it is const (skip CPU GEMM weight packing when executing on CUDA)
+        // pack B if it is const (skip CPU GEMM weight packing when executing on CUDA;
+        // forward() still packs lazily if a layer later falls back to CPU)
         if (!IS_DNN_CUDA_TARGET(preferableTarget) && constB(mode) && blobs[0].data != last_packed_blob_data) {
-            packed_B.clear();
-            packed_B.shrink_to_fit();
-            thin_packed_B.clear();
-            thin_packed_B.shrink_to_fit();
-
-            engine_B.release();
-            if (blobs[0].type() == CV_32F && gemmEngineEnabled()) {
-                std::vector<Mat> outputs;
-                outputs_arr.getMatVector(outputs);
-                const auto shape_A = shape(inputs[0]), shape_Y = shape(outputs[0]);
-                const int na = shape_A.back(), N = shape_Y.back();
-                const int ma = shape_A.size() >= 2 ? shape_A[shape_A.size() - 2] : 1;
-                const int K = trans_a ? ma : na;
-                engine_B.pack(blobs[0].ptr<const float>(), blobs[0].step[0], N, K, trans_b);
-            }
-
-            bool mlas_packed = !engine_B.empty();
-#ifdef HAVE_MLAS
-            packed_B_mlas.release();
-            packed_B_mlas_M = packed_B_mlas_N = packed_B_mlas_K = 0;
-            if (!mlas_packed && mlasAvailable() && !opt.use_rvv) {
-                std::vector<Mat> outputs;
-                outputs_arr.getMatVector(outputs);
-                const auto shape_A = shape(inputs[0]);
-                const auto shape_Y = shape(outputs[0]);
-                const int na = shape_A[shape_A.size() - 1];
-                const int N  = shape_Y[shape_Y.size() - 1];
-                // rank-1 A / (N,) Y of the MatMul rewrite: M == 1 (see getMemoryShapes())
-                const int ma = shape_A.size() >= 2 ? shape_A[shape_A.size() - 2] : 1;
-                const int M  = shape_Y.size() >= 2 ? shape_Y[shape_Y.size() - 2] : 1;
-                const int K  = trans_a ? ma : na;
-                const Mat& Bmat = blobs[0];
-                const int ldb = Bmat.size[Bmat.dims - 1];
-                const size_t packed_bytes = mlasSgemmPackBSize(trans_a, trans_b, N, K);
-                if (packed_bytes > 0 && packed_bytes <= static_cast<size_t>(INT_MAX)) {
-                    packed_B_mlas.create(1, static_cast<int>(packed_bytes), CV_8U);
-                    if (mlasSgemmPackB(trans_a, trans_b, N, K,
-                                       Bmat.ptr<const float>(), ldb,
-                                       packed_B_mlas.data)) {
-                        packed_B_mlas_M = M;
-                        packed_B_mlas_N = N;
-                        packed_B_mlas_K = K;
-                        mlas_packed = true;
-                    } else {
-                        packed_B_mlas.release();
-                    }
-                }
-            }
-#endif
-            if (!mlas_packed) {
-                fastGemmPackB(blobs[0], packed_B, trans_b, opt);
-
-                if (!trans_a && blobs[0].type() == CV_32F) {
-                    std::vector<Mat> outputs;
-                    outputs_arr.getMatVector(outputs);
-                    if (!outputs.empty()) {
-                        const auto &Y = outputs[0];
-                        const auto shape_Y = shape(Y);
-                        const int N = shape_Y.back();
-                        const int K = trans_b ? blobs[0].size[1] : blobs[0].size[0];
-                        const int rows_thin = flatten_a ? shape_Y[shape_Y.size() - 2]
-                                                        : (int)(Y.total() / (size_t)N);
-                        if (fastGemmThinEligible(rows_thin, N, K)) {
-                            thin_packed_B.resize(fastGemmThinPackBSize(N, K));
-                            const size_t ldb_K = trans_b ? 1 : N;
-                            const size_t ldb_N = trans_b ? K : 1;
-                            fastGemmThinPackB(N, K, blobs[0].ptr<const float>(),
-                                              ldb_K, ldb_N, thin_packed_B.data());
-                        }
-                    }
-                }
-            }
-
-            last_packed_blob_data = blobs[0].data;
+            std::vector<Mat> outputs;
+            outputs_arr.getMatVector(outputs);
+            packConstB(inputs[0], outputs.empty() ? Mat() : outputs[0]);
         }
 
         if (constC(mode) && flatten_a) {
@@ -507,6 +506,9 @@ public:
         // In flatten_a=false mode the output keeps A's leading dims, so the
         // GEMM row count spans those dims as well: rows = total(Y)/N.
         const int rows = flatten_a ? M : (int)(Y.total() / (size_t)N);
+
+        if (constB(mode) && blobs[0].data != last_packed_blob_data)
+            packConstB(A, Y);
 
         const bool engineB = constB(mode) && !engine_B.empty() && engine_B.n == N && engine_B.k == K;
         const bool haveC = constC(mode) || inputs.size() >= 3;

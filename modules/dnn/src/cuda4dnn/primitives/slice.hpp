@@ -69,6 +69,8 @@ namespace cv { namespace dnn { namespace cuda4dnn {
             auto input = csl::viewOf<T>(inputs[0]);
             for (size_t i = 0; i < outputs.size(); ++i)
             {
+                if (outputs[i].empty() || outputs[i].total() == 0)
+                    continue;
                 auto output = csl::spanOf<T>(outputs[i]);
                 kernels::slice<T>(stream, output, input, offsets[i],
                                   i < steps.size() ? steps[i] : std::vector<std::int64_t>());

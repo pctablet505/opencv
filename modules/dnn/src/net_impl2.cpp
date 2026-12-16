@@ -1970,12 +1970,17 @@ static void forwardOpCUDA(Net::Impl* netimpl, GraphImpl* gimpl, size_t opidx,
 {
     Ptr<Layer> exec = gimpl->exec_[opidx];
     CV_Assert(exec && netimpl->cudaInfo);
+    bool allEmpty = !outputs.empty();
     for (size_t i = 0; i < outputs.size(); i++) {
-        if (outMats[i].total() == 0) {
-            for (size_t k = 0; k < outputs.size(); k++)
-                netimpl->cudaSetHostDirty(outputs[k]);
-            return;
+        if (outMats[i].total() != 0) {
+            allEmpty = false;
+            break;
         }
+    }
+    if (allEmpty) {
+        for (size_t k = 0; k < outputs.size(); k++)
+            netimpl->cudaSetHostDirty(outputs[k]);
+        return;
     }
     std::vector<UMat> inpG(inputs.size()), outG(outputs.size());
     const Ptr<LayerInfo>& op = gimpl->prog_[opidx];
@@ -1984,7 +1989,7 @@ static void forwardOpCUDA(Net::Impl* netimpl, GraphImpl* gimpl, size_t opidx,
         op->type == "Unsqueeze" || op->type == "Slice2" || op->type == "Tile2" ||
         op->type == "Resize2" || op->type == "Pad2" || op->type == "ConstantOfShape");
     for (size_t i = 0; i < inputs.size(); i++) {
-        if (inpMats[i].empty())
+        if (inpMats[i].empty() || inpMats[i].total() == 0)
             continue;
         if (hostSizedTail && (i > 0 || op->type == "ConstantOfShape"))
             continue;
@@ -1992,6 +1997,10 @@ static void forwardOpCUDA(Net::Impl* netimpl, GraphImpl* gimpl, size_t opidx,
         inpG[i] = netimpl->cudaDeviceBuffer(inputs[i]);
     }
     for (size_t i = 0; i < outputs.size(); i++) {
+        if (outMats[i].total() == 0) {
+            netimpl->cudaSetHostDirty(outputs[i]);
+            continue;
+        }
         outG[i] = netimpl->getCudaArgBuffer(outputs[i], outMats[i]);
         int oidx = outputs[i].idx;                       // op writes the device buffer
         netimpl->cudaArgDeviceDirty[oidx] = 1;
