@@ -6,6 +6,7 @@
 #include "cv2_convert.hpp"
 #include "cv2_numpy.hpp"
 #include "cv2_util.hpp"
+#include "opencv2/core/cuda.hpp"
 #include "opencv2/core/utils/logger.hpp"
 
 #include <limits>
@@ -353,6 +354,56 @@ static PyObject* pyopencv_from_new_array(const cv::Mat& m, PyArray_Descr* descr)
     return o;
 }
 
+static const cv::MatAllocator* getPageLockedMatAllocator()
+{
+    static const cv::MatAllocator* alloc =
+        cv::cuda::getCudaEnabledDeviceCount() > 0
+            ? cv::cuda::HostMem::getAllocator(cv::cuda::HostMem::PAGE_LOCKED)
+            : nullptr;
+    return alloc;
+}
+
+static void pyopencv_mat_capsule_destructor(PyObject* cap)
+{
+    cv::Mat* owner = static_cast<cv::Mat*>(PyCapsule_GetPointer(cap, "cv::Mat"));
+    delete owner;
+}
+
+// Zero-copy NumPy view backed by a cv::Mat owner in a PyCapsule (avoids copy + page faults
+// for pinned CUDA output buffers and sole-owner contiguous Mats).
+static PyObject* pyopencv_from_zero_copy_mat(const cv::Mat& m, PyArray_Descr* descr)
+{
+    const int cn = m.channels();
+    int dims = m.dims;
+    cv::AutoBuffer<npy_intp> _sizes(dims + 1);
+    for (int i = 0; i < dims; i++)
+        _sizes[i] = (npy_intp)m.size[i];
+    if (cn > 1)
+        _sizes[dims++] = cn;
+
+    Py_INCREF(descr);
+    PyObject* o = PyArray_NewFromDescr(&PyArray_Type, descr, dims, _sizes.data(),
+                                       nullptr, m.data, NPY_ARRAY_WRITEABLE | NPY_ARRAY_C_CONTIGUOUS, nullptr);
+    if (!o)
+        return nullptr;
+
+    cv::Mat* owner = new cv::Mat(m);
+    PyObject* cap = PyCapsule_New(owner, "cv::Mat", pyopencv_mat_capsule_destructor);
+    if (!cap)
+    {
+        delete owner;
+        Py_DECREF(o);
+        return nullptr;
+    }
+    if (PyArray_SetBaseObject((PyArrayObject*)o, cap) < 0)
+    {
+        Py_DECREF(cap);
+        Py_DECREF(o);
+        return nullptr;
+    }
+    return o;
+}
+
 template<>
 PyObject* pyopencv_from(const cv::Mat& m)
 {
@@ -393,6 +444,26 @@ PyObject* pyopencv_from(const cv::Mat& m)
         else
             descr = PyArray_DescrFromType(cvDepthToNumpyType(m.depth()));
         return pyopencv_from_new_array(m, descr);
+    }
+    // Zero-copy wrap contiguous pinned (HostMem::PAGE_LOCKED) or sole-owner non-NumpyAllocator Mats
+    // via a PyCapsule holding a cv::Mat reference, avoiding a full-buffer allocation + memcpy.
+    if (m.u && m.allocator != &GetNumpyAllocator() && m.isContinuous() &&
+        !(m.u->flags & cv::UMatData::USER_ALLOCATED) && m.u->urefcount == 0 && m.u->mapcount == 0)
+    {
+        const bool isPinned = (m.allocator != nullptr && m.allocator == getPageLockedMatAllocator());
+        if (isPinned || CV_XADD(&m.u->refcount, 0) == 1)
+        {
+            PyArray_Descr* descr = exotic ? exotic : PyArray_DescrFromType(cvDepthToNumpyType(m.depth()));
+            if (descr)
+            {
+                PyObject* zeroCopy = pyopencv_from_zero_copy_mat(m, descr);
+                if (!exotic)
+                    Py_DECREF(descr);
+                if (zeroCopy)
+                    return zeroCopy;
+                PyErr_Clear();
+            }
+        }
     }
     // NumpyAllocator gives bfloat16 / float8 arrays their exact dtype here too.
     cv::Mat temp, *p = (cv::Mat*)&m;
