@@ -135,13 +135,13 @@ public:
                 t = netimpl_->argData(inputs[0]).type;
             if (!const_B || trans_a || (t >= 0 && t != CV_32F))
                 return false;
-            // InnerProductOp computes A*B + C: no alpha/beta scaling, and C only as a constant length-N row
-            if (alpha != 1.f || inputs.size() > 1)
+            // InnerProductOp computes A*B + C; alpha/beta are folded into constant B/C in initCUDA().
+            if (inputs.size() > 1)
                 return false;
             if (blobs.size() >= 2) {
                 const Mat& C = blobs[1];
                 const int N = trans_b ? blobs[0].size[0] : blobs[0].size[1];
-                if (beta != 1.f || C.dims < 1 || C.total() != (size_t)N || C.size[C.dims - 1] != N)
+                if (C.dims < 1 || C.total() != (size_t)N || C.size[C.dims - 1] != N)
                     return false;
             }
             return true;
@@ -718,6 +718,18 @@ public:
             Mat Bt;
             cv::transpose(B, Bt);
             B = Bt;
+        }
+        if (alpha != 1.f)
+        {
+            Mat Bscaled;
+            B.convertTo(Bscaled, CV_32F, alpha);
+            B = Bscaled;
+        }
+        if (!C.empty() && beta != 1.f)
+        {
+            Mat Cscaled;
+            C.convertTo(Cscaled, CV_32F, beta);
+            C = Cscaled;
         }
         // flatten_a=false keeps A's leading dims as rows, as forward() does: only the last axis is K
         auto flatten_start_axis = flatten_a ? normalize_axis(1, inputs[0].dims) : inputs[0].dims - 1;

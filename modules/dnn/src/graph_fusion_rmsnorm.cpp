@@ -177,8 +177,13 @@ struct ModelFusionRMSNorm
 
 void Net::Impl::fuseRMSNorm()
 {
-    // RMSNormalization has no CUDA exec, and one such op sends the whole graph to the CPU.
-    if (preferableBackend != DNN_BACKEND_OPENCV || preferableTarget != DNN_TARGET_CPU)
+    const bool okCpu = preferableBackend == DNN_BACKEND_OPENCV && preferableTarget == DNN_TARGET_CPU;
+#ifdef HAVE_CUDA
+    const bool okCuda = preferableBackend == DNN_BACKEND_CUDA && IS_DNN_CUDA_TARGET(preferableTarget);
+#else
+    const bool okCuda = false;
+#endif
+    if (!okCpu && !okCuda)
         return;
     ModelFusionRMSNorm pass(this);
     pass.fuse();
