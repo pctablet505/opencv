@@ -1080,6 +1080,19 @@ void Net::Impl::fuseChains()
     fuseGeneralSDPAInGraph(*this, mainGraph, protectedArgs);
 }
 
+void Net::Impl::fusePostShapeFold()
+{
+    if (!mainGraph)
+        return;
+    std::set<int> protectedArgs;
+    for (const Ptr<Graph>& g : allgraphs)
+        collectProtectedArgs(g, protectedArgs, false);
+    eliminateIdentityOpsInGraph(*this, mainGraph, protectedArgs);
+    fuseInputScalars();
+    fuseTransposeMatMul();
+    fuseGeneralSDPAInGraph(*this, mainGraph, protectedArgs);
+}
+
 void Net::Impl::fuseTransformLayoutChains()
 {
     // Chain pass only: the passes above already ran before the snapshot. TransformLayout

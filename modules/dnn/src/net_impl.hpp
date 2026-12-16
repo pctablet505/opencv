@@ -180,6 +180,33 @@ struct Net::Impl : public detail::NetImplBase
     };
     bool fusedSnapshotValid = false;
     std::vector<FusedGraphSnapshot> fusedSnapshot;
+
+    // Lazy per-input-shape specialization snapshot (CUDA default unpinned path):
+    // preserves the post-prepareForInference() unspecialized graph (shallow const Mat headers)
+    // so concrete input shapes can fold Shape chains & unlock CUDA Graph / SDPA automatically,
+    // and revert cleanly on shape changes (with thrash guard).
+    struct ShapeSpecSnapshot {
+        bool valid = false;
+        bool hasDynamicOps = false;
+        bool disabled = false;
+        int switchCount = 0;
+        std::vector<MatShape> activeShapes;
+        std::vector<ArgData> baseArgs;
+        NamesHash baseArgNames;
+        std::vector<std::pair<int, Mat> > baseConstTensors;
+        std::vector<FusedGraphSnapshot> baseGraphs;
+        struct SavedMatMul { Ptr<LayerInfo> op; bool ta, tb; float alpha; };
+        struct SavedGemm   { Ptr<LayerInfo> op; bool ta, tb; float alpha; };
+        struct SavedSoftmax { Ptr<LayerInfo> op; float scale; };
+        std::vector<SavedMatMul> savedMatMuls;
+        std::vector<SavedGemm> savedGemms;
+        std::vector<SavedSoftmax> savedSoftmaxes;
+    };
+    ShapeSpecSnapshot shapeSpec;
+    void saveShapeSpecBase();
+    void restoreShapeSpecBase();
+    void maybeSpecializeForInputShapes(InputArrayOfArrays inputs);
+    void fusePostShapeFold();
     TracingMode tracingMode;
     ProfilingMode profilingMode;
     std::vector<int64_t> dimvalues;

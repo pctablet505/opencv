@@ -768,7 +768,7 @@ void Net::Impl::finalizeGraph(const Ptr<Graph>& graph, bool useCUDA)
             backend = DNN_BACKEND_OPENCV;
         }
         CV_Assert(exec);
-        if (useCUDA && backend == DNN_BACKEND_OPENCV)
+        if (backend == DNN_BACKEND_OPENCV)
             exec->preferableTarget = DNN_TARGET_CPU;
         // Re-finalize can hand back the same object, so reset state for the new backend.
         exec->packedWeightEpoch = 0;
@@ -940,6 +940,197 @@ void Net::Impl::allocateLayerOutputs(
     }
 }
 
+void Net::Impl::saveShapeSpecBase()
+{
+    shapeSpec.baseArgs = args;
+    shapeSpec.baseArgNames = argnames;
+    shapeSpec.baseConstTensors.clear();
+    for (size_t i = 0; i < args.size() && i < __tensors__.size(); i++) {
+        if (args[i].kind == DNN_ARG_CONST && !__tensors__[i].empty())
+            shapeSpec.baseConstTensors.emplace_back((int)i, __tensors__[i]);
+    }
+    shapeSpec.baseGraphs.clear();
+    shapeSpec.savedMatMuls.clear();
+    shapeSpec.savedGemms.clear();
+    shapeSpec.savedSoftmaxes.clear();
+    for (const Ptr<Graph>& g : allgraphs) {
+        FusedGraphSnapshot snap;
+        snap.graph = g;
+        const std::vector<Ptr<LayerInfo> >& prog = g->prog();
+        snap.prog = prog;
+        snap.inputs.reserve(prog.size());
+        snap.outputs.reserve(prog.size());
+        for (const Ptr<LayerInfo>& op : prog) {
+            snap.inputs.push_back(op ? op->inputs : std::vector<Arg>());
+            snap.outputs.push_back(op ? op->outputs : std::vector<Arg>());
+            if (!op)
+                continue;
+            if (MatMulLayer* mm = dynamic_cast<MatMulLayer*>(op.get()))
+                shapeSpec.savedMatMuls.push_back({op, mm->trans_a, mm->trans_b, mm->alpha});
+            else if (GemmLayer* gm = dynamic_cast<GemmLayer*>(op.get()))
+                shapeSpec.savedGemms.push_back({op, gm->trans_a, gm->trans_b, gm->alpha});
+            else if (SoftmaxLayer* sm = dynamic_cast<SoftmaxLayer*>(op.get()))
+                shapeSpec.savedSoftmaxes.push_back({op, sm->scale});
+        }
+        shapeSpec.baseGraphs.push_back(std::move(snap));
+    }
+}
+
+void Net::Impl::restoreShapeSpecBase()
+{
+    if (!shapeSpec.valid || shapeSpec.baseGraphs.empty())
+        return;
+    const std::vector<Arg>& gr_inputs = mainGraph->inputs();
+    std::vector<Mat> savedInputs(gr_inputs.size());
+    for (size_t i = 0; i < gr_inputs.size(); i++) {
+        int idx = gr_inputs[i].idx;
+        if (idx >= 0 && idx < (int)__tensors__.size())
+            savedInputs[i] = __tensors__[idx];
+    }
+
+    args = shapeSpec.baseArgs;
+    argnames = shapeSpec.baseArgNames;
+    __tensors__.assign(args.size(), Mat());
+    bufidxs.assign(args.size(), -1);
+    buffers.clear();
+    for (const auto& kv : shapeSpec.baseConstTensors)
+        __tensors__[kv.first] = kv.second;
+    for (size_t i = 0; i < gr_inputs.size(); i++) {
+        int idx = gr_inputs[i].idx;
+        if (idx >= 0 && idx < (int)__tensors__.size())
+            __tensors__[idx] = savedInputs[i];
+    }
+
+    for (const FusedGraphSnapshot& snap : shapeSpec.baseGraphs) {
+        for (size_t i = 0; i < snap.prog.size(); i++) {
+            const Ptr<LayerInfo>& op = snap.prog[i];
+            if (!op)
+                continue;
+            op->inputs = snap.inputs[i];
+            op->outputs = snap.outputs[i];
+        }
+        snap.graph->setProg(snap.prog);
+    }
+    for (const auto& s : shapeSpec.savedMatMuls) {
+        if (MatMulLayer* mm = dynamic_cast<MatMulLayer*>(s.op.get())) {
+            mm->trans_a = s.ta;
+            mm->trans_b = s.tb;
+            mm->alpha = s.alpha;
+        }
+    }
+    for (const auto& s : shapeSpec.savedGemms) {
+        if (GemmLayer* gm = dynamic_cast<GemmLayer*>(s.op.get())) {
+            gm->trans_a = s.ta;
+            gm->trans_b = s.tb;
+            gm->alpha = s.alpha;
+        }
+    }
+    for (const auto& s : shapeSpec.savedSoftmaxes) {
+        if (SoftmaxLayer* sm = dynamic_cast<SoftmaxLayer*>(s.op.get()))
+            sm->scale = s.scale;
+    }
+
+    totalLayers = updateGraphOfs(mainGraph, 0, true);
+    fusedSnapshotValid = false;
+    fusedSnapshot.clear();
+    finalized = false;
+#ifdef HAVE_CUDA
+    cudaGraphReset();
+#endif
+}
+
+void Net::Impl::maybeSpecializeForInputShapes(InputArrayOfArrays inputs)
+{
+#ifndef HAVE_CUDA
+    CV_UNUSED(inputs);
+    return;
+#else
+    if (!mainGraph || preferableBackend != DNN_BACKEND_CUDA || !haveCUDA() ||
+        !pinnedInputShapes.empty() || useKVCache || tracingMode != DNN_TRACE_NONE)
+        return;
+
+    if (!pinnedArgs.empty()) {
+        if (shapeSpec.valid && !shapeSpec.activeShapes.empty()) {
+            restoreShapeSpecBase();
+            shapeSpec.activeShapes.clear();
+        }
+        return;
+    }
+
+    if (shapeSpec.disabled)
+        return;
+
+    if (!prepared)
+        prepareForInference();
+
+    if (!shapeSpec.valid) {
+        // Restore pre-block-layout graph if finalize() already ran once before specializing.
+        if (fusedSnapshotValid) {
+            restoreFusedSnapshot();
+            fusedSnapshotValid = false;
+            fusedSnapshot.clear();
+            finalized = false;
+        }
+        bool hasDyn = false, hasSub = false;
+        for (const Ptr<LayerInfo>& op : mainGraph->prog()) {
+            if (!op)
+                continue;
+            if (op->subgraphs()) { hasSub = true; break; }
+            if (op->type == "Shape" || op->dynamicOutputShapes())
+                hasDyn = true;
+        }
+        shapeSpec.valid = true;
+        shapeSpec.hasDynamicOps = hasDyn && !hasSub;
+        if (shapeSpec.hasDynamicOps)
+            saveShapeSpecBase();
+    }
+
+    if (!shapeSpec.hasDynamicOps)
+        return;
+
+    const std::vector<Arg>& gr_inputs = mainGraph->inputs();
+    const size_t n_in = gr_inputs.size();
+    if (n_in == 0)
+        return;
+
+    std::vector<MatShape> curShapes(n_in);
+    const bool explicitInputs = !inputs.empty();
+    if (explicitInputs && inputs.total() != n_in)
+        return;
+    for (size_t i = 0; i < n_in; i++) {
+        MatShape s = explicitInputs ? inputs.getMat((int)i).shape() : argTensor(gr_inputs[i]).shape();
+        if (s.empty() || s.hasSymbols())
+            return;
+        curShapes[i] = s;
+    }
+
+    if (shapeSpec.activeShapes == curShapes)
+        return;
+
+    // Shape changed: revert cleanly to the unspecialized base graph first.
+    if (!shapeSpec.activeShapes.empty()) {
+        shapeSpec.switchCount++;
+        restoreShapeSpecBase();
+        shapeSpec.activeShapes.clear();
+        static constexpr int kMaxShapeSpecSwitches = 4;
+        if (shapeSpec.switchCount > kMaxShapeSpecSwitches) {
+            shapeSpec.disabled = true;
+            return;
+        }
+    }
+
+    pinnedInputShapes = curShapes;
+    constFold();
+    pinnedInputShapes.clear();
+    fusePostShapeFold();
+    totalLayers = updateGraphOfs(mainGraph, 0, true);
+    fusedSnapshotValid = false;
+    fusedSnapshot.clear();
+    finalized = false;
+    shapeSpec.activeShapes = curShapes;
+#endif
+}
+
 void Net::Impl::forwardMainGraph(InputArrayOfArrays inputs, OutputArrayOfArrays outputs)
 {
 #ifdef HAVE_ONNXRUNTIME
@@ -983,6 +1174,7 @@ void Net::Impl::forwardMainGraph(InputArrayOfArrays inputs, OutputArrayOfArrays 
     if (!mainGraph) {
         CV_Error(Error::StsNullPtr, "the model was not loaded");
     }
+    maybeSpecializeForInputShapes(inputs);
     finalize();  // select per-op executors for the chosen backend/target (idempotent)
     // ************ uncomment one of the lines below for debugging **********
     //tracingMode = DNN_TRACE_OP;
@@ -1070,6 +1262,15 @@ void Net::Impl::forwardWithSingleOutput(const std::string& outname, OutputArrayO
             CV_Error(Error::StsNullPtr, "the model was not loaded");
         }
         if (!outname.empty()) {
+            if (shapeSpec.valid && !shapeSpec.activeShapes.empty()) {
+                bool isMainOut = false;
+                for (const Arg& o : mainGraph->outputs())
+                    if (args.at(o.idx).name == outname) { isMainOut = true; break; }
+                if (!isMainOut) {
+                    restoreShapeSpecBase();
+                    shapeSpec.activeShapes.clear();
+                }
+            }
             auto it = argnames.find(outname);
             if (it == argnames.end()) {
                 size_t excl = outname.rfind('!');
@@ -1771,8 +1972,15 @@ static void forwardOpCUDA(Net::Impl* netimpl, GraphImpl* gimpl, size_t opidx,
         }
     }
     std::vector<UMat> inpG(inputs.size()), outG(outputs.size());
+    const Ptr<LayerInfo>& op = gimpl->prog_[opidx];
+    const bool hostSizedTail = op && op->dynamicOutputShapes() && (
+        op->type == "Reshape2" || op->type == "Expand2" || op->type == "Squeeze" ||
+        op->type == "Unsqueeze" || op->type == "Slice2" || op->type == "Tile2" ||
+        op->type == "Resize2" || op->type == "Pad2" || op->type == "ConstantOfShape");
     for (size_t i = 0; i < inputs.size(); i++) {
         if (inpMats[i].empty())
+            continue;
+        if (hostSizedTail && (i > 0 || op->type == "ConstantOfShape"))
             continue;
         netimpl->cudaUploadArg(inputs[i], inpMats[i]);   // H2D only if host-authoritative
         inpG[i] = netimpl->cudaDeviceBuffer(inputs[i]);

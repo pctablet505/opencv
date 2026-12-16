@@ -322,6 +322,10 @@ void Net::Impl::setPreferableBackend(Net& net, int backendId)
             )
         {
             if (preferableBackend != backendId) {
+                if (backendId != DNN_BACKEND_CUDA && shapeSpec.valid && !shapeSpec.activeShapes.empty()) {
+                    restoreShapeSpecBase();
+                    shapeSpec.activeShapes.clear();
+                }
                 preferableBackend = backendId;
                 finalized = false;  // re-select per-op executors on next finalize()
                 outputPool.clear();

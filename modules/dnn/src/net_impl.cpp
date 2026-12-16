@@ -162,6 +162,7 @@ void Net::Impl::clear()
     pinnedInputShapes.clear();
     fusedSnapshotValid = false;
     fusedSnapshot.clear();
+    shapeSpec = ShapeSpecSnapshot();
     outputPool.clear();
 #ifdef HAVE_CUDA
     cudaOutputFloat.clear();
@@ -1570,6 +1571,9 @@ void Net::Impl::setInputShape(const String& inputName, const MatShape& shape)
         for (size_t i = 0; i < inputs.size(); i++) {
             if (args.at(inputs[i].idx).name == inputName) {
                 CV_Check(inputName, !finalized, "setInputShape() must be called before the first forward()");
+                if (shapeSpec.valid && !shapeSpec.activeShapes.empty())
+                    restoreShapeSpecBase();
+                shapeSpec = ShapeSpecSnapshot();
                 pinnedInputShapes.resize(inputs.size());
                 pinnedInputShapes[i] = shape;
                 prepared = false;
