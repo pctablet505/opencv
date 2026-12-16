@@ -204,6 +204,9 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
 
             CUDA4DNN_CHECK_CUDNN(cudnnCreateConvolutionDescriptor(&descriptor));
             try {
+                // half accumulates in FP32 (PSEUDO_HALF_CONFIG), matching cuBLAS, ONNX Runtime, and N-d convs:
+                // avoids TRUE_HALF accuracy loss and cuDNN's unvectorized FP16 depthwise direct kernel slowdown.
+                const cudnnDataType_t computeType = std::is_same<T, half>::value ? CUDNN_DATA_FLOAT : detail::get_data_type<T>();
                 const auto rank = zero_padding.size();
                 if (rank == 2) {
                     CUDA4DNN_CHECK_CUDNN(
@@ -213,21 +216,19 @@ namespace cv { namespace dnn { namespace cuda4dnn { namespace csl { namespace cu
                             stride[0], stride[1],
                             dilation[0], dilation[1],
                             CUDNN_CROSS_CORRELATION,
-                            detail::get_data_type<T>()
+                            computeType
                         )
                     );
                 } else {
                     std::vector<int> ipadding(std::begin(zero_padding), std::end(zero_padding));
                     std::vector<int> istride(std::begin(stride), std::end(stride));
                     std::vector<int> idilation(std::begin(dilation), std::end(dilation));
-                    /* half data with FP32 compute (PSEUDO_HALF_CONFIG) for N-d: cuDNN has no TRUE_HALF
-                     * algorithm for many 3D convolutions ("did not return a suitable algorithm") */
                     CUDA4DNN_CHECK_CUDNN(
                         cudnnSetConvolutionNdDescriptor(
                             descriptor,
                             rank, ipadding.data(), istride.data(), idilation.data(),
                             CUDNN_CROSS_CORRELATION,
-                            std::is_same<T, half>::value ? CUDNN_DATA_FLOAT : detail::get_data_type<T>()
+                            computeType
                         )
                     );
                 }
